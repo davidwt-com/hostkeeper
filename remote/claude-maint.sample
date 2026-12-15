@@ -106,7 +106,7 @@ do_compose_backup() {
   local dir="${COMPOSE_PROJECTS[$proj]}"
   local dest="${BACKUP_ROOT}/${proj}"
   local out="${dest}/$(date +%Y%m%d-%H%M%S).tar.gz"
-  local -a vols=() paths=() keep=() old=()
+  local -a vols=() paths=() keep=()
   local v p f a b rc skip
 
   install -d -o root -g root -m 700 "$dest"
@@ -198,11 +198,100 @@ do_compose_backup() {
   chmod 600 "$out"
   ls -lh "$out" | awk '{print "wrote: " $9 " (" $5 ")"}'
 
+  prune_archives "$dest"
+}
+
+# Keep the newest BACKUP_KEEP archives in one backup directory and delete
+# the rest. Shared by the compose and host backups.
+prune_archives() {
+  local dest="$1"
+  local -a old=()
   mapfile -t old < <(ls -1t "${dest}"/*.tar.gz 2>/dev/null | tail -n +$((BACKUP_KEEP + 1)))
   if [[ ${#old[@]} -gt 0 ]]; then
     echo "pruning ${#old[@]} backup(s) beyond the newest ${BACKUP_KEEP}"
     rm -f "${old[@]}"
   fi
+}
+
+# Back up the host itself: system config, home directories, cron jobs, the
+# locally installed admin scripts (this wrapper included), the package
+# selection list, and the newest archive of each compose project. Enough to
+# rebuild on a fresh install of the same distribution; container images are
+# re-pulled, not archived. Never stops a stack.
+#
+# The archive holds root-only secrets (password hashes, SSH host keys,
+# application keys), so it stays root-owned 0600 and no action ever reads it
+# back out. Retrieval is a human-run, passworded step (fetch-host-backup.sh).
+do_host_backup() {
+  local dest="${BACKUP_ROOT}/host"
+  local name out day tmp p proj newest rc grp
+  local -a paths=()
+  name="$(date +%Y%m%d-%H%M%S).tar.gz"
+  out="${dest}/${name}"
+  day="${name:0:4}-${name:4:2}-${name:6:2}"
+
+  install -d -o root -g root -m 700 "$dest"
+
+  echo "note: this does not stop any stack. For a fresh, consistent project"
+  echo "      backup, run compose-backup <project> first."
+
+  # Missing paths are skipped, not fatal: not every host has every one.
+  for p in /etc /root /usr/local/sbin /var/spool/cron /home; do
+    if [[ -e "$p" ]]; then paths+=("$p"); fi
+  done
+
+  # Only the newest archive per project, and never anything under host/.
+  # `|| true`: with no archives, ls fails, and pipefail + set -e would abort.
+  for proj in "${!COMPOSE_PROJECTS[@]}"; do
+    newest="$(ls -1t "${BACKUP_ROOT}/${proj}"/*.tar.gz 2>/dev/null | head -1 || true)"
+    if [[ -n "$newest" ]]; then paths+=("$newest"); fi
+  done
+
+  tmp="$(mktemp -d)"
+  dpkg --get-selections > "${tmp}/pkg-selections.txt"
+
+  echo "archiving ${#paths[@]} path(s) + pkg-selections.txt -> ${out}"
+  printf '  %s\n' "${paths[@]}"
+
+  # Exclude patterns are unanchored on purpose: they match whether or not tar
+  # has stripped the leading "/". The .cache one may match at any depth. The
+  # second, after --no-wildcards-match-slash, matches only an archive-shaped
+  # name (YYYYMMDD-HHMMSS.tar.gz) directly in a home directory: a copy left
+  # staged there by an interrupted fetch, so archives never nest. Anything
+  # deeper or differently named is user data and is kept. Exit 1 is "file
+  # changed while reading" — tolerable on a live system; anything higher is
+  # a real failure.
+  rc=0
+  tar -czf "$out" \
+    --exclude='home/*/.cache' \
+    --no-wildcards-match-slash \
+    --exclude='home/*/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].tar.gz' \
+    "${paths[@]}" -C "$tmp" pkg-selections.txt 2>/dev/null || rc=$?
+  rm -rf "$tmp"
+  if [[ $rc -gt 1 ]]; then
+    echo "backup failed (tar exit $rc)" >&2
+    rm -f "$out"
+    return 1
+  fi
+  chmod 600 "$out"
+  ls -lh "$out" | awk '{print "wrote: " $9 " (" $5 ")"}'
+
+  prune_archives "$dest"
+
+  grp="$(id -gn "$CALLER" 2>/dev/null || echo "$CALLER")"
+  cat <<EOF
+
+Retrieve it (run these yourself; step 1 asks for your password):
+  ./fetch-host-backup.sh ${name}
+
+or by hand:
+  # 1. on the host
+  sudo install -m 600 -o ${CALLER} -g ${grp} ${out} ~${CALLER}/${name}
+  # 2. locally, from the hostkeeper checkout
+  mkdir -p archive/${day} && scp <ssh-alias>:${name} archive/${day}/
+  # 3. on the host, once the local copy checks out
+  rm ~${CALLER}/${name}
+EOF
 }
 
 ACTION="${1:-}"
@@ -518,6 +607,32 @@ case "$ACTION" in
     echo "deleted: $target"
     ;;
 
+  host-backup)
+    log "host-backup"
+    do_host_backup
+    ;;
+
+  host-backup-ls)
+    log "host-backup-ls"
+    dest="${BACKUP_ROOT}/host"
+    mapfile -t archives < <(ls -1t "${dest}"/*.tar.gz 2>/dev/null)
+    if [[ ${#archives[@]} -eq 0 ]]; then
+      echo "no host backups (${dest})"
+      exit 0
+    fi
+    printf '%-24s %6s  %s\n' ARCHIVE SIZE MODIFIED
+    for f in "${archives[@]}"; do
+      printf '%-24s %6s  %s\n' \
+        "$(basename "$f")" \
+        "$(stat -c %s "$f" | numfmt --to=iec)" \
+        "$(stat -c %y "$f" | cut -d. -f1)"
+    done
+    prune=$(( ${#archives[@]} + 1 - BACKUP_KEEP ))
+    if (( prune < 0 )); then prune=0; fi
+    echo
+    echo "${#archives[@]} backup(s), BACKUP_KEEP=${BACKUP_KEEP} — next backup prunes ${prune}"
+    ;;
+
   compose-up)
     proj="${1:-}"
     is_allowed_compose_project "$proj" || { echo "refused: unlisted compose project '$proj'" >&2; exit 1; }
@@ -664,7 +779,7 @@ case "$ACTION" in
 
   *)
     echo "refused: unknown action '$ACTION'" >&2
-    echo "allowed actions: status|restart|logs|disk|ports|auth-log|docker-ps|docker-logs|docker-restart|docker-stats|docker-disk|container-health|container-http-probe|apt-upgrade|cert-expiry|compose-ps|compose-logs|compose-restart|compose-images|compose-config|compose-backup|compose-backup-ls|compose-backup-rm|compose-up|compose-update|ufw-status|fail2ban-status|apparmor-status|mail-queue" >&2
+    echo "allowed actions: status|restart|logs|disk|ports|auth-log|docker-ps|docker-logs|docker-restart|docker-stats|docker-disk|container-health|container-http-probe|apt-upgrade|cert-expiry|compose-ps|compose-logs|compose-restart|compose-images|compose-config|compose-backup|compose-backup-ls|compose-backup-rm|host-backup|host-backup-ls|compose-up|compose-update|ufw-status|fail2ban-status|apparmor-status|mail-queue" >&2
     log "REFUSED unknown action: $ACTION $*"
     exit 1
     ;;
