@@ -72,4 +72,18 @@ run 's/^ipv4: .*/ipv4: changed/' 's/^uptime: .*/uptime: up 1 minute/'
 t_grep '^verdict: SAME-DISK$' "$T_TMP/out.txt" "volatile-only differences stay SAME-DISK"
 t_nogrep '^differs: ' "$T_TMP/out.txt" "volatile keys are not listed as differs"
 
+# Remote collection body, run locally: tool probes must find binaries that
+# live only in an sbin dir (not in the ssh user's PATH).
+sed -n "/<<'REMOTE'/,/^REMOTE\$/p" restore-survey.sh | sed '1d;$d' > "$T_TMP/body.sh"
+mkdir -p "$T_TMP/sbin"
+printf '#!/bin/sh\nexit 0\n' > "$T_TMP/sbin/ufw"; chmod +x "$T_TMP/sbin/ufw"
+if command -v ufw >/dev/null 2>&1; then
+  echo "skip: ufw already on PATH"
+else
+  RM=/nonexistent HK_EXTRA_PATH="$T_TMP/sbin" bash "$T_TMP/body.sh" > "$T_TMP/facts.txt" 2>/dev/null
+  t_grep '^tool_ufw: yes$' "$T_TMP/facts.txt" "ufw in an sbin dir is detected"
+  RM=/nonexistent HK_EXTRA_PATH=/nonexistent bash "$T_TMP/body.sh" > "$T_TMP/facts.txt" 2>/dev/null
+  t_grep '^tool_ufw: no$' "$T_TMP/facts.txt" "ufw absent everywhere reports no"
+fi
+
 t_done

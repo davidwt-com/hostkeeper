@@ -154,6 +154,10 @@ collect_facts() {
   local script
   script="RM='${REMOTE_MAINT_PATH}'
 $(cat <<'REMOTE'
+# A non-root ssh user's PATH usually lacks the sbin dirs, where ufw and other
+# admin tools live; without this every such probe reports "no". HK_EXTRA_PATH
+# is only a test seam: it is never set over ssh, so the default always applies.
+PATH="$PATH:${HK_EXTRA_PATH:-/usr/local/sbin:/usr/sbin:/sbin}"
 have() { command -v "$1" >/dev/null 2>&1 && echo yes || echo no; }
 osr() { ( . /etc/os-release 2>/dev/null; eval "echo \"\${$1:-unknown}\"" ); }
 echo "reachable: yes"
