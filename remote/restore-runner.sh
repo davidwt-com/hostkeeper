@@ -504,11 +504,17 @@ rr_account_list() {
 # the body; "lines" prints the lines to append.
 rr_new_keys() {
   awk -v mode="$3" '
+    # The type is found by its exact OpenSSH name followed by a base64 body
+    # (always "AAAA..."), not by a prefix: a quoted option such as
+    # command="exec ssh-agent" holds tokens that look like a type, and taking
+    # one would print the real body as the "comment". With no match, the
+    # summary is "?" and nothing from the line.
     function parse(s,   n, f, i) {
       ktype = "?"; kbody = s; kcomment = ""
       n = split(s, f, /[ \t]+/)
       for (i = 1; i < n; i++) {
-        if (f[i] ~ /^(ssh-|ecdsa-|sk-)/) {
+        if (f[i] ~ /^((ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521))(-cert-v01@openssh\.com)?|sk-(ssh-ed25519|ecdsa-sha2-nistp256)(@openssh\.com|-cert-v01@openssh\.com))$/ \
+            && f[i + 1] ~ /^AAAA/) {
           ktype = f[i]; kbody = f[i + 1]
           for (i += 2; i <= n; i++) kcomment = kcomment (kcomment == "" ? "" : " ") f[i]
           return

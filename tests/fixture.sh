@@ -30,6 +30,9 @@ FX_KEY_SHARED="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-SHARED-${FX_SENTINEL} alice@lapt
 FX_KEY_HOSTONLY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-HOSTONLY-${FX_SENTINEL} alice@newbox"
 FX_KEY_ARCHONLY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-ARCHONLY-${FX_SENTINEL} alice@oldbox"
 FX_KEY_OPTS="no-pty,command=\"/usr/bin/true\" ssh-rsa AAAAB3NzaC1yc2E-OPTS-${FX_SENTINEL} deploy key"
+# An option whose quoted value holds an ssh- token: the type must still be
+# found by the exact key-type names, or the body ends up in the preview.
+FX_KEY_AGENTOPT="command=\"exec ssh-agent\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-AGENTOPT-${FX_SENTINEL} alice@agent"
 FX_KEY_BOB="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-BOB-${FX_SENTINEL} bob@oldbox"
 FX_KEY_CAROL="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-CAROL-${FX_SENTINEL} carol@oldbox"
 FX_KEY_ROOT="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-ROOT-${FX_SENTINEL} root@oldbox"
@@ -102,7 +105,7 @@ fx_archive() {
   _fx_file "$src/home/alice/nl"$'\n'"name" 644 'newline name'
   _fx_file "$src/home/alice/.ssh/config" 600 'Host example'
   _fx_keys "$src/home/alice/.ssh/authorized_keys" \
-    "# ${FX_SENTINEL} archived keys" "$FX_KEY_SHARED" "$FX_KEY_ARCHONLY" "$FX_KEY_OPTS" ""
+    "# ${FX_SENTINEL} archived keys" "$FX_KEY_SHARED" "$FX_KEY_ARCHONLY" "$FX_KEY_OPTS" "$FX_KEY_AGENTOPT" ""
   _fx_file "$src/home/bob/bob.txt" 644 'bob file'
   _fx_keys "$src/home/bob/.ssh/authorized_keys" "$FX_KEY_BOB"
   _fx_file "$src/home/carol/.ssh/config" 600 'Host carol'

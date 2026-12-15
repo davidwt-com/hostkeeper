@@ -177,6 +177,8 @@ t_eq "$(stat -c %a "$KEYS")" "600" "keys: file mode 600"
 t_eq "$(stat -c %a "$R/home/alice/.ssh")" "700" "keys: .ssh mode 700"
 t_grep '^ *key \+ alice ssh-ed25519 alice@oldbox$' "$OUT" "keys: preview shows account, type, comment"
 t_grep '^ *key \+ alice ssh-rsa deploy key$' "$OUT" "keys: preview skips the options prefix"
+t_eq "$(grep -c AGENTOPT "$KEYS")" "1" "keys: key whose option holds an ssh- token appended once"
+t_grep '^ *key \+ alice ssh-ed25519 alice@agent$' "$OUT" "keys: an ssh- token inside an option is not taken as the type"
 t_nogrep 'key \+ alice ssh-ed25519 alice@laptop' "$OUT" "keys: shared key not previewed"
 t_nogrep 'AAAA' "$OUT" "keys: preview shows no key body"
 
