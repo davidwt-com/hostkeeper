@@ -57,6 +57,7 @@ Code, this warning is the entire control.
 | `connect.sh` | Attach to (or create) a persistent remote tmux session |
 | `check.sh` / `check-detailed.sh` | Read-only health snapshots |
 | `mark-mail-read.sh` | Mark the remote mailbox as read, non-interactively |
+| `fetch-host-backup.sh` | Human-run: copy a `host-backup` archive to `archive/` (gitignored) and verify it |
 | `install-local.sh` | Local prep |
 | `verify-install.sh` | Post-install, end-to-end validation |
 | `remote/claude-maint` / `.sample` | The root wrapper (gitignored / template) |
@@ -91,6 +92,11 @@ Code, this warning is the entire control.
   multi-step or long-running work.
 - `./mark-mail-read.sh` — mark the whole mailbox read without the
   interactive `mail` REPL.
+- `./fetch-host-backup.sh [archive]` — copy a `host-backup` archive
+  (newest by default) to `archive/YYYY-MM-DD/`, check its sha256, and
+  remove the staged copy on the host. Run it yourself: it asks for your
+  sudo password, and the archive holds root-only secrets, so keep it out
+  of git and off shared drives.
 
 ## Updating the wrapper
 

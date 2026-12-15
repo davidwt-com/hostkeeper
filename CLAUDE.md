@@ -80,6 +80,8 @@ the remote host.
    - `claude-maint compose-backup <project>`
    - `claude-maint compose-backup-ls <project>`
    - `claude-maint compose-backup-rm <project> <archive> confirm`
+   - `claude-maint host-backup`
+   - `claude-maint host-backup-ls`
    - `claude-maint compose-up <project> confirm [service]`
    - `claude-maint compose-update <project> confirm`
    - `claude-maint ufw-status`
@@ -106,6 +108,16 @@ the remote host.
    the next backup will prune — use it to pick the argument for
    `compose-backup-rm`, and to check retention without writing a new
    archive.
+
+   `host-backup` archives the host itself (`/etc`, `/root`,
+   `/usr/local/sbin`, cron spools, `/home`, the package list, and the
+   newest backup of each compose project) into `BACKUP_ROOT/host`. It
+   stops nothing and only writes into the backup root, so it needs no
+   `confirm`. The archive holds root-only secrets, and no action reads it
+   back out: retrieval is the human's `./fetch-host-backup.sh`, which asks
+   for their sudo password. Never run that script yourself, and never open
+   a retrieved archive's contents. `host-backup-ls` is the read-only
+   listing, in the same shape as `compose-backup-ls`.
 
    `compose-restart` only restarts existing containers. A container's
    environment and mounts are fixed when it is created, so changes to
