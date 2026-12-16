@@ -541,7 +541,9 @@ STUB_IP_ADDRS="$ADDR" STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_SSHD_LISTEN="$AD
 t_grep '^systemctl restart ssh$' "$CALLS" "services, ListenAddress local and config newer than sshd: ssh restarted"
 t_grep 'second session' "$OUT" "services, ssh restarted: second-session reminder"
 t_eq "$(grep -m1 -E '^(systemctl restart ssh|ip )' "$CALLS" | cut -d' ' -f1)" "ip" \
-  "services, ssh restarted: the address check runs before the restart"
+  "services, ssh restarted: an address check precedes the restart"
+t_eq "$(grep -c '^ip ' "$CALLS")" "2" "services, ssh restarted: the address check runs in the preview and again before the restart"
+t_eq "$(grep -c '^sshd -t$' "$CALLS")" "2" "services, ssh restarted: sshd -t runs in the preview and again before the restart"
 STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_IP_FAIL=1 rr "yes\n" "$ARC" services
 t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "services, ip fails: ssh not restarted"
 
