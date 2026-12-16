@@ -74,6 +74,21 @@ got="$(
 )"
 t_eq "$got" "owned,free" "rr_is_pkg_owned: owned path yes, operator file no"
 
+# On the host the runner runs with ROOT=/ (no --root), which every other test
+# here replaces with a temp dir. The engine's symlink filter, run first in
+# every phase, must work there too: a listed directory that is not a symlink
+# on the real root is kept. (Only reads /; found by the container test.)
+d="hk-no-such-dir-$$"
+mkdir -p "$T_TMP/src-slash/$d"
+printf '%s\0' "$d" > "$T_TMP/slash.list0"
+got="$(
+  source "$RUNNER"
+  ROOT=/ WORK="$T_TMP"
+  if rr_prune_symlinked_dirs "$T_TMP/slash.list0" "$T_TMP/src-slash" / 2>&1; then echo -n "ok:"; fi
+  tr '\0' '\n' < "$T_TMP/slash.list0"
+)"
+t_eq "$got" "ok:$d" "ROOT=/: the symlink filter succeeds and keeps a plain directory"
+
 # --- refusals before any write ---------------------------------------------
 
 new_env refuse

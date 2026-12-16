@@ -351,7 +351,9 @@ rr_rsync() { (umask 022 && rsync -a -O --checksum --no-implied-dirs --from0 "$@"
 rr_prune_symlinked_dirs() {
   local list=$1 src="${2%/}" dst="${3%/}" p r tmp rel
   local -a refused=()
-  rel="$(rr_rel "$dst")" || return 1
+  # dst is "" for ROOT=/ (the host's case): "$dst/$p" is then right, but
+  # rr_rel must be given "/".
+  rel="$(rr_rel "${dst:-/}")" || return 1
   while IFS= read -r -d '' p; do
     if [[ -d "$src/$p" && ! -L "$src/$p" && -L "$dst/$p" ]]; then refused+=("$p"); fi
   done < "$list"
