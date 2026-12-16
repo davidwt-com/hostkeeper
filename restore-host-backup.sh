@@ -16,8 +16,9 @@
 # for "yes" in your terminal. An agent session must never run this script.
 #
 # Steps:
-#   1. Validate the archive path and the phase names, before any connection
-#      (and before .env is read via ssh-lib.sh).
+#   1. Validate the archive path and the phase names, and refuse unless stdin
+#      is a terminal, before any connection (and before .env is read via
+#      ssh-lib.sh).
 #   2. Upload the archive and remote/restore-runner.sh to your remote home as
 #      .part files (mode 0600), check both sha256 sums against the local
 #      copies, then rename them.
@@ -71,6 +72,12 @@ for q in "${PHASES[@]}"; do
   if [[ "$named" == *" $q "* ]]; then run_phases+=("$q"); fi
 done
 
+# Interactive only: the runner asks for the sudo password and a "yes" per
+# phase in this terminal. Checked before .env is read or anything is uploaded,
+# so a non-interactive caller (a pipe, a cron job, an agent session) is
+# stopped before the archive's secrets leave this machine.
+[[ -t 0 ]] || { echo "refused: run this from an interactive terminal (stdin is not a tty)" >&2; exit 1; }
+
 cd "$(dirname "$0")"
 [[ -f "remote/${RUNNER}" ]] || { echo "error: remote/${RUNNER} not found in this checkout" >&2; exit 1; }
 
@@ -86,15 +93,20 @@ run_line="sudo bash ~/${RUNNER} ~/${arc}"
 # every exit, remove what is left there (the runner moves the archive out when
 # it stages it; the runner itself and any .part stay behind) and check, in the
 # same ssh call, that it is gone. If that cannot be confirmed, say so loudly.
-uploaded=0 renamed=0
+uploaded=0
 on_exit() {
   [[ $uploaded -eq 1 ]] || return 0
-  local names="${arc} ${arc}.part ${RUNNER} ${RUNNER}.part"
-  local out left=() n
+  local all=("$arc" "${arc}.part" "$RUNNER" "${RUNNER}.part")
+  local names="${all[*]}"
+  local out left=() n k
   out="$(hostkeeper_ssh "cd ~ && rm -f -- ${names}; ls -d -- ${names} 2>/dev/null; echo hostkeeper-check-done" 2>/dev/null)" || true
   if [[ "$out" == *hostkeeper-check-done* ]]; then
+    # Keep only lines that are one of the four names: anything else the remote
+    # side printed (a login banner, a shell rc echo) is not a leftover.
     while read -r n; do
-      [[ -n "$n" && "$n" != hostkeeper-check-done ]] && left+=("$n")
+      for k in "${all[@]}"; do
+        if [[ "$n" == "$k" ]]; then left+=("$n"); fi
+      done
     done <<<"$out"
     if [[ ${#left[@]} -eq 0 ]]; then
       echo "uploads removed from your remote home."
@@ -103,8 +115,10 @@ on_exit() {
     echo >&2
     echo "WARNING: these uploads are still in your remote home:" >&2
   else
-    # Could not reach the host to check: name what should be there.
-    if [[ $renamed -eq 1 ]]; then left=("$arc" "$RUNNER"); else left=("${arc}.part" "${RUNNER}.part"); fi
+    # Could not reach the host to check. Name all four: a drop between the
+    # two renames, or a copy left by an earlier dropped run, can leave any of
+    # them (and rm -f on a name that is not there is harmless).
+    left=("${all[@]}")
     echo >&2
     echo "WARNING: could not reach the host to remove the uploads; these may" >&2
     echo "still be in your remote home:" >&2
@@ -121,7 +135,8 @@ local_runner_sum="$(sha256sum "remote/${RUNNER}" | awk '{print $1}')"
 
 # Upload under .part names, created empty with mode 0600 first so the copy is
 # never readable by anyone else, and only rename once both checksums match:
-# nothing at the final names is ever an unverified copy.
+# nothing at the final names is ever an unverified copy. The renames use -T so
+# a directory (or a link to one) at a final name is refused, not moved into.
 echo "uploading ${arc} and ${RUNNER} to your remote home..."
 hostkeeper_ssh "umask 077 && cd ~ && rm -f -- ${arc}.part ${RUNNER}.part && : > ${arc}.part && : > ${RUNNER}.part"
 # Armed only now: until the first byte is sent there is nothing secret to
@@ -143,8 +158,7 @@ if [[ -z "$remote_arc_sum" || "$remote_arc_sum" != "$local_arc_sum" \
   exit 1
 fi
 
-hostkeeper_ssh "cd ~ && mv -f -- ${arc}.part ${arc} && mv -f -- ${RUNNER}.part ${RUNNER}"
-renamed=1
+hostkeeper_ssh "cd ~ && mv -fT -- ${arc}.part ${arc} && mv -fT -- ${RUNNER}.part ${RUNNER}"
 echo "verified: ${arc} (sha256 ${local_arc_sum})"
 
 # One tty session for the whole run: one sudo password prompt, and every
@@ -158,7 +172,7 @@ case "$rc" in
   2)   echo "a phase failed and was rolled back; the run stopped there (see above)." >&2 ;;
   255) echo "the ssh connection failed or dropped during the session." >&2 ;;
   129|130|143) echo "the restore run was interrupted (exit ${rc})." >&2 ;;
-  *)   echo "the runner refused, or sudo did not start it (exit ${rc}) — see the message above." >&2 ;;
+  *)   echo "the runner stopped with exit ${rc} (refused, sudo failed, or an error) — see above." >&2 ;;
 esac
 echo "next: re-run ./restore-survey.sh to see where the host stands."
 exit "$rc"

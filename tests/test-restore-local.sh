@@ -25,16 +25,29 @@ mkdir -p "$REPO/remote" "$BIN" "$STATE" "$FAKE_HOME" "$LOCAL"
 cp restore-host-backup.sh ssh-lib.sh "$REPO/" 2>/dev/null
 cp remote/restore-runner.sh "$REPO/remote/"
 
-# A test fixture, never the real file: placeholder values only.
-cat > "$REPO/.env" <<'ENV'
-SSH_ALIAS=fakehost
-REMOTE_MAINT_PATH=/fake/claude-maint
-TMUX_SESSION=t
-MAIL_USER=u
-ENV
+# A test fixture, never the real file: one line per key that .env.sample
+# names, with a placeholder value.
+ENV_KEYS=()
+while IFS= read -r k; do ENV_KEYS+=("$k"); done \
+  < <(sed -n 's/^\([A-Z_][A-Z0-9_]*\)=.*/\1/p' .env.sample)
+: > "$REPO/.env"
+for k in "${ENV_KEYS[@]}"; do
+  case "$k" in
+    SSH_ALIAS)         v=fakehost ;;
+    REMOTE_MAINT_PATH) v=/fake/claude-maint ;;
+    TMUX_SESSION)      v=t ;;
+    MAIL_USER)         v=u ;;
+    *)                 v=placeholder ;;
+  esac
+  printf '%s=%s\n' "$k" "$v" >> "$REPO/.env"
+done
+if ! grep -q '^SSH_ALIAS=fakehost$' "$REPO/.env"; then
+  echo "ABORT: .env.sample names no SSH_ALIAS; the fake .env would not point at the stub host" >&2
+  exit 1
+fi
 
 # Nothing from the caller's environment may leak into the run.
-unset SSH_ALIAS REMOTE_MAINT_PATH TMUX_SESSION MAIL_USER
+unset "${ENV_KEYS[@]}"
 export HOSTKEEPER_CONTROL_PATH="$T_TMP/ctl.sock"
 export STUB_STATE="$STATE" FAKE_HOME STUB_STRAY="$T_TMP/stray.log"
 
@@ -51,7 +64,11 @@ export STUB_STATE="$STATE" FAKE_HOME STUB_STRAY="$T_TMP/stray.log"
 #                            the connection: exit 255, and every later call
 #                            fails with 255 too.
 #   any other sudo           refused (exit 99): never run
-#   anything else            run with bash, HOME and cwd = the fake home
+#   anything else            run with bash, HOME and cwd = the fake home.
+#                            STUB_SSH_NOISE: print that line first (a login
+#                            banner). STUB_DROP_AFTER_MV=1: the rename line
+#                            runs, then the connection drops (exit 255, and
+#                            every later call too).
 cat > "$BIN/ssh" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$STUB_STATE/ssh.log"
@@ -93,6 +110,12 @@ if [[ "$cmd" == *sudo* ]]; then
   echo "stub ssh: refusing to run a sudo command: $cmd" >&2
   printf '%s\n' "$cmd" >> "$STUB_STRAY"
   exit 99
+fi
+if [[ -n "${STUB_SSH_NOISE:-}" ]]; then echo "$STUB_SSH_NOISE"; fi
+if [[ "${STUB_DROP_AFTER_MV:-}" == 1 && "$cmd" == *"mv -f"* ]]; then
+  ( cd "$FAKE_HOME" && HOME="$FAKE_HOME" bash -c "$cmd" )
+  touch "$STUB_STATE/dropped"
+  exit 255
 fi
 cd "$FAKE_HOME" && HOME="$FAKE_HOME" exec bash -c "$cmd"
 STUB
@@ -149,10 +172,27 @@ reset_state() {
   mkdir -p "$STATE" "$FAKE_HOME"
 }
 
+# The script refuses unless stdin is a terminal, so runs go through a pty
+# (util-linux `script`).
+if ! SHELL=/bin/bash script -qec true /dev/null < /dev/null > /dev/null 2>&1; then
+  echo "ABORT: these tests need util-linux 'script' to run the script under a pty" >&2
+  exit 1
+fi
+
 # run_script [args...]: run the temp copy from $LOCAL (so a relative archive
-# path is resolved against the caller's directory). Sets RC; output in
-# $T_TMP/out.txt and $T_TMP/err.txt.
+# path is resolved against the caller's directory), stdin a pty. Sets RC;
+# output in $T_TMP/out.txt and $T_TMP/err.txt.
 run_script() {
+  RC=0
+  local a cmd
+  cmd="cd $(printf %q "$LOCAL") && exec bash $(printf %q "$REPO/restore-host-backup.sh")"
+  for a in "$@"; do cmd+=" $(printf %q "$a")"; done
+  cmd+=" > $(printf %q "$T_TMP/out.txt") 2> $(printf %q "$T_TMP/err.txt")"
+  SHELL=/bin/bash script -qec "$cmd" /dev/null < /dev/null > "$T_TMP/pty.txt" 2>&1 || RC=$?
+}
+
+# run_script_notty [args...]: the same with stdin /dev/null (not a terminal).
+run_script_notty() {
   RC=0
   ( cd "$LOCAL" && bash "$REPO/restore-host-backup.sh" "$@" ) \
     > "$T_TMP/out.txt" 2> "$T_TMP/err.txt" < /dev/null || RC=$?
@@ -214,6 +254,15 @@ t_grep 'bad archive name' "$T_TMP/err.txt" "no .env, bad name: validated first"
 t_nogrep '\.env' "$T_TMP/err.txt" "no .env, bad name: .env never consulted"
 mv "$REPO/env.aside" "$REPO/.env"
 
+# Not a terminal (a pipe, cron, an agent session): refused before .env is
+# read or anything leaves this machine.
+reset_state
+run_script_notty "$ARC" etc
+t_eq "$RC" 1 "no tty: exit 1"
+t_grep 'not a tty' "$T_TMP/err.txt" "no tty: says so"
+t_nofile "$STATE/ssh.log" "no tty: no ssh call"
+t_nofile "$STATE/scp.log" "no tty: nothing uploaded"
+
 # --- host unreachable from the start ------------------------------------------------
 
 # Nothing was sent, so there is nothing to warn about (the usual case before
@@ -238,7 +287,7 @@ t_eq "$RC" 0 "happy: exit 0"
 t_eq "$(cat "$STATE/run.log" 2>/dev/null)" "sudo bash ~/restore-runner.sh ~/$ARC etc home" "happy: run line"
 t_eq "$(grep -c '' "$STATE/run.log" 2>/dev/null)" 1 "happy: one run session"
 t_grep "^600 $ARC $ARC_SUM\$" "$STATE/snapshot.log" "happy: archive in home at run time, 0600, intact"
-t_grep "^[0-7]+ restore-runner.sh $RUNNER_SUM\$" "$STATE/snapshot.log" "happy: runner in home at run time, intact"
+t_grep "^600 restore-runner.sh $RUNNER_SUM\$" "$STATE/snapshot.log" "happy: runner in home at run time, 0600, intact"
 t_nogrep '\.part' "$STATE/snapshot.log" "happy: no .part at run time"
 t_eq "$(grep -c '' "$STATE/snapshot.log" 2>/dev/null)" 2 "happy: nothing else in home at run time"
 t_eq "$(home_listing)" "" "happy: home empty afterwards"
@@ -271,7 +320,7 @@ t_eq "$RC" 1 "refused: exit 1"
 t_file "$STATE/run.log" "refused: runner was started"
 t_eq "$(home_listing)" "" "refused: uploads removed"
 t_nogrep 'WARNING' "$T_TMP/err.txt" "refused: no leftover warning"
-t_grep 'refused, or sudo did not start it' "$T_TMP/err.txt" "refused: reported"
+t_grep 'stopped with exit 1 \(refused, sudo failed, or an error\)' "$T_TMP/err.txt" "refused: reported"
 
 # A failed, rolled-back phase passes the runner's exit code through.
 reset_state
@@ -289,7 +338,7 @@ STUB_RUN_DROP=1 run_script "$ARC" etc home
 t_eq "$RC" 255 "dropped: exit 255"
 t_grep "~/$ARC" "$T_TMP/err.txt" "dropped: warning names the archive"
 t_grep "~/restore-runner.sh" "$T_TMP/err.txt" "dropped: warning names the runner"
-t_grep "rm -f ~/$ARC ~/restore-runner.sh\$" "$T_TMP/err.txt" "dropped: prints the rm line"
+t_grep "rm -f ~/$ARC ~/$ARC.part ~/restore-runner.sh ~/restore-runner.sh.part\$" "$T_TMP/err.txt" "dropped: prints the rm line"
 t_file "$FAKE_HOME/$ARC" "dropped: archive still in home (as the warning says)"
 
 # --- re-run over the leftovers ------------------------------------------------------
@@ -304,6 +353,35 @@ t_eq "$(cat "$STATE/run.log" 2>/dev/null)" "sudo bash ~/restore-runner.sh ~/$ARC
 t_grep "^600 $ARC $ARC_SUM\$" "$STATE/snapshot.log" "re-run: fresh archive at run time"
 t_eq "$(home_listing)" "" "re-run: home empty afterwards"
 t_nogrep 'WARNING' "$T_TMP/err.txt" "re-run: no leftover warning"
+
+# --- more failure shapes -------------------------------------------------------------
+
+# The connection drops right after the renames: the warning must still name
+# the final-name archive copy (it names all four, unverified).
+reset_state
+STUB_DROP_AFTER_MV=1 run_script "$ARC" etc
+t_eq "$RC" 255 "drop after rename: exit 255"
+t_file "$FAKE_HOME/$ARC" "drop after rename: archive at its final name"
+t_nofile "$STATE/run.log" "drop after rename: runner never started"
+t_grep "rm -f ~/$ARC ~/$ARC.part ~/restore-runner.sh ~/restore-runner.sh.part\$" "$T_TMP/err.txt" \
+  "drop after rename: rm line names all four"
+
+# Remote output that is not one of the four names (a login banner) is not a
+# leftover.
+reset_state
+STUB_SSH_NOISE="Welcome to the fake host" run_script "$ARC" etc
+t_eq "$RC" 0 "banner: exit 0"
+t_eq "$(home_listing)" "" "banner: home empty afterwards"
+t_nogrep 'WARNING' "$T_TMP/err.txt" "banner: no false leftover warning"
+
+# A directory at the final archive name is refused, not moved into.
+reset_state
+mkdir "$FAKE_HOME/$ARC"
+run_script "$ARC" etc
+t_eq "$([[ $RC -ne 0 ]] && echo nonzero)" nonzero "dir at final name: nonzero exit"
+t_nofile "$STATE/run.log" "dir at final name: runner never started"
+t_eq "$(ls -A "$FAKE_HOME/$ARC" 2>/dev/null)" "" "dir at final name: nothing moved into it"
+t_grep "^  ~/$ARC\$" "$T_TMP/err.txt" "dir at final name: warning names what is left"
 
 # No case ever let a sudo command other than the run line through.
 t_nofile "$T_TMP/stray.log" "no stray sudo"
