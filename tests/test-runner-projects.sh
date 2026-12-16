@@ -506,6 +506,14 @@ STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_INACTIVE=fail2ban rr "yes\n" "$ARC" s
 t_eq "$RC" "2" "reminder: the check fails (fail2ban stays down)"
 t_grep '^systemctl restart ufw$' "$CALLS" "reminder: ufw was restarted"
 t_grep 'second session' "$OUT" "reminder: printed even though the check failed"
+# ufw restarted, then the ssh restart fails: the apply fails, the reminder still prints.
+mkdir -p "$R/etc/ssh"
+echo "Port 22" > "$R/etc/ssh/sshd_config"
+STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_SYSTEMCTL_FAIL="restart ssh" \
+  rr "yes\n" "$ARC" services
+t_eq "$RC" "2" "reminder: the ssh restart fails"
+t_grep '^systemctl restart ufw$' "$CALLS" "reminder, failed apply: ufw was restarted"
+t_grep 'second session' "$OUT" "reminder: printed even though the apply failed"
 
 # --- ssh: sshd -t must pass before it is started; second-session reminder -------------
 
