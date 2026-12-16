@@ -13,6 +13,9 @@
 #   STUB_SSHD_PRE_RC      exit code of `sshd -t -f <file>` (staged check), default 0
 #   STUB_SSHD_POST_RC     exit code of `sshd -t` (post-write check), default 0
 #   STUB_SSHD_PORT        port printed by `sshd -T` as "port N", default 22
+#   STUB_SSHD_PORT_WHEN   "TEXT PORT": `sshd -T` prints "port PORT" instead
+#                         while $ROOT/etc/ssh/sshd_config contains TEXT (a
+#                         port that follows the configuration on disk)
 #   STUB_SSHD_LISTEN      whitespace-separated "host:port" values `sshd -T`
 #                         also prints as "listenaddress <value>" lines
 #                         (default: none)
@@ -180,7 +183,12 @@ case "$name" in
       *-T*)
         if [[ -n "${STUB_SSHD_TFAIL:-}" ]]; then exit 255; fi
         if [[ -n "${STUB_SSHD_CFAIL:-}" && "$*" == *-C* ]]; then exit 255; fi
-        echo "port ${STUB_SSHD_PORT:-22}"
+        port="${STUB_SSHD_PORT:-22}"
+        if [[ -n "${STUB_SSHD_PORT_WHEN:-}" && -n "${ROOT:-}" ]] \
+           && grep -qF -- "${STUB_SSHD_PORT_WHEN% *}" "${ROOT%/}/etc/ssh/sshd_config" 2> /dev/null; then
+          port="${STUB_SSHD_PORT_WHEN##* }"
+        fi
+        echo "port $port"
         for a in ${STUB_SSHD_LISTEN:-}; do echo "listenaddress $a"; done
         echo "pubkeyauthentication ${STUB_SSHD_PUBKEY:-yes}"
         echo "authorizedkeysfile ${STUB_SSHD_AKF:-.ssh/authorized_keys .ssh/authorized_keys2}"

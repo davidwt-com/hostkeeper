@@ -2441,10 +2441,14 @@ rr_etc_after() {
       echo "etc: this run did not change the SSH host keys. Only if your workstation"
       echo "     reports a host key mismatch, run this on it (this runner never runs it):"
     fi
-    echo "    ssh-keygen -R <host>"
+    rr_known_hosts_cmd
   fi
   return 0
 }
+
+# rr_known_hosts_cmd: the command that drops a host's known_hosts entry on the
+# operator's workstation, as a line to print. Never run here.
+rr_known_hosts_cmd() { echo "    ssh-keygen -R <host>"; }
 
 # rr_etc_rolledback: after a rollback, put running services back on the
 # restored files: reload systemd if the after step had, and restart docker
@@ -3698,22 +3702,31 @@ rr_services_steps() {
 }
 
 # rr_ssh_revert: put the etc/ssh files the etc phase changed back as they were
-# before any restore, then `sshd -t` and restart ssh. The pre-restore state of
-# each path is its first record across every run's etc phase under
-# BACKUP_ROOT/pre-restore (the etc phase may have run in an earlier
-# invocation; oldest run first, so the state before any restore wins): a
-# path the apply log records as created is removed (and a directory it
-# created, once empty), one with a backup copy gets that copy back, and the
-# attributes the run snapshotted (.meta: mode, owner, mtime) are set again.
-# When no record exists, or sshd -t fails, nothing is restarted and the
+# before this archive was first restored, then `sshd -t` and restart ssh. The
+# pre-restore state of each path is its first record across the etc phases of
+# every run for this archive under BACKUP_ROOT/pre-restore (the runs whose
+# archive file, rr_pre_dir, holds exactly $ARC_NAME; the etc phase may have
+# run in an earlier invocation; oldest run first, so the state before this
+# archive's first etc run wins). Runs for another archive, and older runs that
+# recorded none, are passed over: their copies may be months old. A path the
+# apply log records as created is removed (and a directory it created, once
+# empty), one with a backup copy gets that copy back, and the attributes the
+# run snapshotted (.meta: mode, owner, mtime) are set again. A host key put
+# back or removed is said so: the workstation's known_hosts entry changes
+# again. ssh is then restarted only when `sshd -t` passes and the ports the
+# put-back configuration listens on get through the firewall (rr_ssh_fw_ok).
+# When no record exists, or either check fails, nothing is restarted and the
 # recovery steps are printed instead. Returns 1 then.
 rr_ssh_revert() {
-  local base="${ROOT%/}" run log rec p t m u g mt n=0
+  local base="${ROOT%/}" run log rec p t m u g mt n=0 keys=0 a
   local -A orig=() attr=()
   local -a dirs=() paths=()
   for log in "$BACKUP_ROOT"/pre-restore/*/etc.log; do
     [[ -f "$log" ]] || continue
     run="${log%/etc.log}"
+    a=""
+    if [[ -f "$run/archive" && ! -L "$run/archive" ]]; then a="$(cat -- "$run/archive" 2> /dev/null)" || a=""; fi
+    [[ "$a" == "$ARC_NAME" ]] || continue
     while IFS= read -r -d '' rec; do
       p="${rec:1}"
       [[ "$p" == etc/ssh/* ]] || continue
@@ -3735,8 +3748,8 @@ rr_ssh_revert() {
     fi
   done
   if [[ ${#paths[@]} -eq 0 && ${#attr[@]} -eq 0 ]]; then
-    echo "services: no pre-restore copy of /etc/ssh was found under $BACKUP_ROOT/pre-restore/"
-    echo "     (no etc phase changed it), so there is nothing to put back."
+    echo "services: no pre-restore copy of /etc/ssh was found under $BACKUP_ROOT/pre-restore/ for $ARC_NAME"
+    echo "     (no etc phase restoring this archive changed it), so there is nothing to put back."
     rr_ssh_recovery
     return 1
   fi
@@ -3744,10 +3757,12 @@ rr_ssh_revert() {
     t="$base/$p"
     if [[ "${orig[$p]}" == absent ]]; then
       if [[ -L "$t" || ( -e "$t" && ! -d "$t" ) ]]; then
-        rm -f -- "$t" && echo "  removed: $(rr_log_name "$p") (the restore created it)" && n=$((n + 1))
+        rm -f -- "$t" && echo "  removed: $(rr_log_name "$p") (the restore created it)" && n=$((n + 1)) \
+          && if [[ "$p" == etc/ssh/ssh_host_* ]]; then keys=1; fi
       fi
     elif [[ ! -d "$t" || -L "$t" ]]; then
-      rm -f -- "$t" && cp -a -- "${orig[$p]}" "$t" && echo "  put back: $(rr_log_name "$p")" && n=$((n + 1))
+      rm -f -- "$t" && cp -a -- "${orig[$p]}" "$t" && echo "  put back: $(rr_log_name "$p")" && n=$((n + 1)) \
+        && if [[ "$p" == etc/ssh/ssh_host_* ]]; then keys=1; fi
     fi
   done
   for (( m = ${#dirs[@]} - 1; m >= 0; m-- )); do
@@ -3765,8 +3780,27 @@ rr_ssh_revert() {
     touch -h -d "@$mt" -- "$t" 2> /dev/null || true
   done
   echo "services: /etc/ssh is as it was before the restore ($n file(s) put back or removed)"
+  if (( keys == 1 )); then
+    # They are put back all the same: a mismatch may be what failed the login.
+    echo "services: the SSH host keys are back to the fresh host's, so the known_hosts entry"
+    echo "     your workstation holds for this host may need refreshing again. Run this on"
+    echo "     your workstation (this runner never runs it):"
+    rr_known_hosts_cmd
+  fi
   if ! sshd -t > /dev/null 2>&1; then
     echo "services: sshd -t FAILED on the pre-restore configuration; ssh not restarted"
+    rr_ssh_recovery
+    return 1
+  fi
+  # The firewall: with ufw active, the ports the put-back configuration
+  # listens on (sshd -T reads the files now on disk) must be admitted by the
+  # rules ufw runs. The gate reads the rules on disk: when the etc phase wrote
+  # ufw files but ufw was not restarted, those are not the running ones (the
+  # etc phase's own ufw gate made sure the restored rules admit ssh).
+  if ! rr_ssh_fw_ok; then
+    rr_ssh_fw_why
+    echo "services: the pre-restore configuration may listen where the firewall drops it; ssh not restarted"
+    echo "     (sshd still runs on the restored configuration). Admit its ports in ufw before restarting ssh."
     rr_ssh_recovery
     return 1
   fi
@@ -3786,8 +3820,9 @@ rr_ssh_recovery() {
   if (( RR_HOLD_HUP == 1 )); then
     echo "     - what this run did after the session hung up: $PRE_DIR/hold.log"
   fi
-  echo "     - compare /etc/ssh with the copies under $BACKUP_ROOT/pre-restore/*/etc/etc/ssh/"
-  echo "       and put back what refuses your login"
+  echo "     - compare /etc/ssh with the copies under $BACKUP_ROOT/pre-restore/<run>/etc/etc/ssh/"
+  echo "       of the runs whose archive file names $ARC_NAME (the oldest holds the state before"
+  echo "       this restore) and put back what refuses your login"
   echo "     - see how sshd treats your login: sshd -T -C user=<you>,host=<your address>,addr=<your address>"
   echo "       (pubkeyauthentication, allowusers/allowgroups, denyusers/denygroups, authorizedkeysfile)"
   echo "     - then: sshd -t && systemctl restart ssh"
@@ -3802,17 +3837,20 @@ rr_ssh_recovery() {
 # another terminal, that a NEW login works: not one that rides this session's
 # multiplexed connection (connect.sh, check.sh), which proves nothing. Only
 # the exact word "ok" ends the hold; anything else, EOF, or a hangup (the
-# session dropped: very likely the lockout itself) puts /etc/ssh back on its
-# pre-restore configuration (rr_ssh_revert) and leaves the phase incomplete;
-# the run then goes on to its normal end. A hangup during the hold is caught,
-# not fatal, so the revert still runs. The answer is read in 2-second slices:
-# a trapped signal does not end a read, and a terminal behind sudo's own pty
-# need not report end-of-file when the ssh session drops, so a hangup is
-# noticed at the next slice instead. From then on the terminal is gone, so
-# the rest of the run's output goes to a root-only log, $PRE_DIR/hold.log
-# (named by the recovery steps), and the run can still reach its end.
+# session dropped: very likely the lockout itself) is "not ok". Then, when
+# ssh was restarted, /etc/ssh goes back on its pre-restore configuration
+# (rr_ssh_revert); when only ufw was, ssh is left alone and the ufw recovery
+# is printed. Either way the phase is incomplete and the run goes on to its
+# normal end. A hangup during the hold is caught, not fatal, so the revert
+# still runs. The answer is read in 2-second slices: a trapped signal does
+# not end a read, and a terminal behind sudo's own pty need not report
+# end-of-file when the ssh session drops, so a hangup is noticed at the next
+# slice instead. From then on the terminal is gone, so the rest of the run's
+# output goes to a root-only log, $PRE_DIR/hold.log (named by the recovery
+# steps), and the run can still reach its end.
 rr_services_hold() {
-  local what ans="" rc
+  local what ans="" rc ssh=0 why
+  if [[ " ${RR_SVC_DID[*]} " == *" ssh "* ]]; then ssh=1; fi
   what="$(printf '%s and ' "${RR_SVC_DID[@]}")"
   echo "services: ${what% and } restarted on the restored configuration. Do NOT close this session."
   echo "     Open a NEW login now from another terminal, with its own connection (./connect.sh"
@@ -3820,7 +3858,11 @@ rr_services_hold() {
   echo "       ssh -o ControlMaster=no -o ControlPath=none <your ssh alias>"
   RR_HOLD_HUP=0
   trap 'RR_HOLD_HUP=1' HUP
-  printf 'services: type ok once that login works (anything else puts ssh back): '
+  if (( ssh == 1 )); then
+    printf 'services: type ok once that login works (anything else puts ssh back): '
+  else
+    printf 'services: type ok once that login works: '
+  fi
   while :; do
     rc=0
     IFS= read -r -t 2 ans || rc=$?
@@ -3831,7 +3873,7 @@ rr_services_hold() {
     break
   done
   if (( RR_HOLD_HUP == 1 )); then
-    mkdir -p -- "$PRE_DIR" 2> /dev/null || true
+    rr_pre_dir 2> /dev/null || true
     exec >> "$PRE_DIR/hold.log" 2>&1
   fi
   [[ -t 0 ]] || echo
@@ -3841,20 +3883,30 @@ rr_services_hold() {
     return 0
   fi
   if (( RR_HOLD_HUP == 1 )); then
-    echo "services: the session hung up during the hold; putting ssh back"
+    why="the session hung up during the hold"
   else
-    echo "services: no ok; putting ssh back on its pre-restore configuration"
+    why="no ok"
   fi
-  if rr_ssh_revert; then
-    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh put back"
-    # Putting ssh back does nothing about the firewall.
-    if [[ " ${RR_SVC_DID[*]} " == *" ufw "* ]]; then
-      echo "services: ufw was restarted on the restored rules too, and stays so. If a new login"
-      echo "     still fails, they may drop ssh: ufw disable (from the provider's console), then fix"
-      echo "     the rules before enabling it again."
-    fi
+  if (( ssh == 0 )); then
+    # Only ufw was restarted: /etc/ssh and the running sshd are as they were.
+    echo "services: $why; ssh was not restarted, so /etc/ssh is left as it is"
+    echo "services: ufw was restarted on the restored rules and stays so. If a new login fails,"
+    echo "     they may drop ssh: ufw disable (from the provider's console), then fix the rules"
+    echo "     before enabling it again."
+    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ufw left on the restored rules"
   else
-    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh NOT put back"
+    echo "services: $why; putting ssh back on its pre-restore configuration"
+    if rr_ssh_revert; then
+      RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh put back"
+      # Putting ssh back does nothing about the firewall.
+      if [[ " ${RR_SVC_DID[*]} " == *" ufw "* ]]; then
+        echo "services: ufw was restarted on the restored rules too, and stays so. If a new login"
+        echo "     still fails, they may drop ssh: ufw disable (from the provider's console), then fix"
+        echo "     the rules before enabling it again."
+      fi
+    else
+      RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh NOT put back"
+    fi
   fi
   trap 'exit 129' HUP
   return 0

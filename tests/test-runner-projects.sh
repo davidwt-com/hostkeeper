@@ -917,6 +917,8 @@ t_eq "$(grep -E '^(sshd -t|systemctl restart ssh)$' "$CALLS" | tail -2 | tr '\n'
 t_grep 'services: incomplete: .*new login not confirmed, ssh put back' "$OUT" "hold, no ok: incomplete"
 t_nogrep "$FX_SENTINEL" "$OUT" "hold, no ok: no file contents"
 t_nogrep 'ufw disable' "$OUT" "hold, no ok: ufw was not restarted, so no ufw line"
+# etc put the archive's host keys in place; the revert puts the fresh ones back.
+t_grep 'host keys are back to the fresh host' "$OUT" "hold, no ok: says the host keys are the fresh host's again"
 # ufw restarted as well: putting ssh back does not touch it, and says so.
 STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
 t_grep '^systemctl restart ufw$' "$CALLS" "hold, no ok, ufw too: ufw was restarted"
@@ -943,6 +945,63 @@ t_grep 'sshd -T -C user=<you>' "$OUT" "hold, no copy: prints the recovery steps"
 t_grep 'ufw disable' "$OUT" "hold, no copy: ufw was restarted, so its recovery line too"
 t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "1" "hold, no copy: ssh not restarted again"
 t_grep 'services: incomplete: .*new login not confirmed, ssh NOT put back' "$OUT" "hold, no copy: incomplete"
+
+# Only ufw was restarted (ssh needed no restart): a no puts nothing of ssh
+# back, even though etc did change /etc/ssh; the ufw recovery instead.
+new_env hold-ufw-only --etc
+rules 22
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+ssh1="$(tree_state "$R/etc/ssh")"
+STUB_SYSTEMCTL_DISABLED=ufw rr "yes\nno\n" "$ARC" services
+t_eq "$RC" "0" "hold, ufw only: exit 0"
+t_grep '^systemctl restart ufw$' "$CALLS" "hold, ufw only: ufw was restarted"
+t_nogrep 'puts ssh back' "$OUT" "hold, ufw only: the prompt does not promise to put ssh back"
+t_nogrep 'put back' "$OUT" "hold, ufw only: nothing of ssh put back"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "0" "hold, ufw only: ssh not restarted"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh1" "hold, ufw only: /etc/ssh left as etc restored it"
+t_grep 'ufw disable' "$OUT" "hold, ufw only: says how to turn ufw off"
+t_grep 'services: incomplete: .*new login not confirmed' "$OUT" "hold, ufw only: incomplete"
+
+# An older run, for another archive (and one from before runs recorded
+# theirs), holds another /etc/ssh: the revert takes only this archive's record.
+new_env hold-other-archive --etc
+rules 22
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+for old in "20000101-000000-1 19990101-000000.tar.gz" "20000101-000001-2 -"; do
+  d="$B/pre-restore/${old% *}"
+  mkdir -p "$d/etc/etc/ssh"
+  : > "$d/etc.log"
+  echo "Port 2200 # an older restore" > "$d/etc/etc/ssh/sshd_config"
+  if [[ "${old#* }" != - ]]; then echo "${old#* }" > "$d/archive"; fi
+done
+rr "yes\n" "$ARC" etc
+STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
+t_grep '^  put back: etc/ssh/sshd_config$' "$OUT" "hold, other archive: sshd_config put back"
+t_nogrep 'older restore' "$R/etc/ssh/sshd_config" "hold, other archive: not from an older restore's record"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "hold, other archive: /etc/ssh as before THIS restore"
+# No record for this archive at all: the steps, naming it.
+rm -rf "$(ls -d "$B"/pre-restore/2* | tail -1)"
+STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
+t_eq "$(grep -c '^  put back' "$OUT")" "0" "hold, other archive: nothing taken from another archive's record"
+t_grep "no pre-restore copy of /etc/ssh was found.*$FX_NAME" "$OUT" "hold, no record for this archive: says so, naming it"
+t_grep 'services: incomplete: .*ssh NOT put back' "$OUT" "hold, no record for this archive: incomplete"
+
+# The pre-restore configuration listens on a port the running ufw rules drop:
+# ssh is not restarted on it.
+new_env hold-fw-block --etc
+rules 22
+echo "Port 2222" >> "$R/etc/ssh/sshd_config"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+STUB_SSHD_PORT_WHEN="# fresh 2222" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
+t_eq "$RC" "0" "hold, firewall blocks the old port: exit 0"
+t_grep '^  put back: etc/ssh/sshd_config$' "$OUT" "hold, firewall blocks the old port: files put back"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "1" "hold, firewall blocks the old port: ssh not restarted again"
+t_grep 'ufw is active and its restored rules do not admit every ssh port' "$OUT" "hold, firewall blocks the old port: says why"
+t_grep 'sshd -T -C user=<you>' "$OUT" "hold, firewall blocks the old port: the recovery steps"
+t_grep 'services: incomplete: .*ssh NOT put back' "$OUT" "hold, firewall blocks the old port: incomplete"
 
 # The session hangs up during the hold (the lockout itself, most likely):
 # caught, and ssh is put back all the same, with the rest of the run's output
