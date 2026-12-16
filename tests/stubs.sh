@@ -24,6 +24,13 @@
 #   STUB_OWNED_MULTI      when set, `dpkg-query -S` names two packages per
 #                         path ("stubpkg-a, stubpkg-b: <path>"), as dpkg does
 #                         for a path several packages share
+#   STUB_DPKG_S_RC        when set, `dpkg-query -S` prints nothing and exits
+#                         with this code (2 = dpkg's fatal error)
+#   STUB_DPKG_W_RC        the same for `dpkg-query -W`
+#   STUB_SYSTEMCTL_INACTIVE  whitespace-separated units that
+#                         `systemctl is-active [--quiet] <unit>` reports as not
+#                         active (exit 3), e.g. a host without docker; every
+#                         other unit is active
 #   STUB_SYSTEMCTL_FAIL   `systemctl <args>` exits 1 when <args> equals this
 #                         string exactly (e.g. "restart docker")
 #   STUB_SYSTEMCTL_LINKS  when set, `systemctl enable <unit>` creates the
@@ -85,6 +92,7 @@ case "$name" in
   dpkg-query)
     case "${1:-}" in
       -S)
+        if [[ -n "${STUB_DPKG_S_RC:-}" ]]; then echo "dpkg-query: error: stub failure" >&2; exit "$STUB_DPKG_S_RC"; fi
         p="${2:-}"; [[ "$p" == "--" ]] && p="${3:-}"
         pkgs=stubpkg
         if [[ -n "${STUB_OWNED_MULTI:-}" ]]; then pkgs="stubpkg-a, stubpkg-b"; fi
@@ -106,6 +114,7 @@ case "$name" in
         exit 1
         ;;
       -W)
+        if [[ -n "${STUB_DPKG_W_RC:-}" ]]; then echo "dpkg-query: error: stub failure" >&2; exit "$STUB_DPKG_W_RC"; fi
         # Answers any -W query with a Conffiles-shaped listing of STUB_OWNED.
         if [[ -n "${STUB_OWNED:-}" && -f "$STUB_OWNED" ]]; then
           while IFS= read -r p; do
@@ -187,6 +196,12 @@ case "$name" in
     ;;
   systemctl)
     if [[ -n "${STUB_SYSTEMCTL_FAIL:-}" && "$*" == "$STUB_SYSTEMCTL_FAIL" ]]; then exit 1; fi
+    if [[ "${1:-}" == "is-active" ]]; then
+      for u in ${STUB_SYSTEMCTL_INACTIVE:-}; do
+        if [[ "$u" == "${*: -1}" ]]; then exit 3; fi
+      done
+      exit 0
+    fi
     if [[ -n "${STUB_SYSTEMCTL_LINKS:-}" && "${1:-}" == "enable" ]]; then
       r="$(safe_root)" || exit 1
       mkdir -p "$r/etc/systemd/system/multi-user.target.wants"

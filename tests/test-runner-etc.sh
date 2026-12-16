@@ -100,6 +100,19 @@ got="$(
 )"
 t_eq "$got" "owned,free" "pkg-owned: 'a, b: <path>' output (several packages) read"
 
+# A dpkg error is neither "owned" nor "not owned": status 2, so callers can
+# refuse instead of failing open.
+pkg_rc() {
+  (
+    export PATH="$BIN:$PATH" STUB_OWNED="$T_TMP/owned.txt"
+    source "$RUNNER"
+    rr_is_pkg_owned "$1"; echo $?
+  )
+}
+t_eq "$(STUB_DPKG_S_RC=2 pkg_rc /etc/fail2ban/jail.local)" "2" "pkg-owned: dpkg-query -S fatal error gives status 2"
+t_eq "$(STUB_DPKG_W_RC=2 pkg_rc /etc/fail2ban/jail.local)" "2" "pkg-owned: dpkg-query -W failure gives status 2"
+t_eq "$(pkg_rc /etc/fail2ban/jail.local)" "1" "pkg-owned: not owned gives status 1"
+
 # --- a phase without a _list hook has an empty list ----------------------------
 
 got="$(
@@ -153,6 +166,8 @@ t_grep '^systemctl enable foo.service$' "$CALLS" "unit: systemctl enable foo.ser
 t_nofile "$R/etc/systemd/system/bar.service" "unit: package-owned bar.service not restored"
 t_nogrep 'enable bar.service' "$CALLS" "unit: package-owned bar.service not enabled"
 t_nofile "$R/etc/systemd/system/sshd.service" "unit: alias link is not a unit, not restored"
+t_grep 'archive release copy' "$R/etc/systemd/system/ssh.service" \
+  "normal mode: a copy of a packaged unit in /etc is restored (same release)"
 t_nofile "$R/etc/systemd/system/multi-user.target.wants" "unit: .wants links not copied (enable makes them)"
 
 t_grep '^systemctl restart docker$' "$CALLS" "docker: daemon.json changed, docker restarted"
@@ -178,6 +193,33 @@ rr "yes\n" "$ARC" etc
 t_eq "$RC" "0" "same daemon.json: exit 0"
 t_grep 'etc: check ok' "$OUT" "same daemon.json: phase applied"
 t_nogrep 'restart docker' "$CALLS" "same daemon.json: docker not restarted"
+
+# --- a host without a running docker: no restart, the phase stays applied --------
+
+new_env nodocker
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SYSTEMCTL_INACTIVE=docker rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "no docker: exit 0"
+t_grep 'etc: done' "$OUT" "no docker: phase done"
+t_nogrep '^systemctl restart docker$' "$CALLS" "no docker: docker not restarted"
+t_grep 'docker is not running' "$OUT" "no docker: says daemon.json waits for docker to start"
+t_file "$R/etc/docker/daemon.json" "no docker: daemon.json stays applied"
+t_grep 'archive' "$R/etc/ssh/sshd_config" "no docker: the rest stays applied"
+t_nogrep 'rolled back' "$OUT" "no docker: nothing rolled back"
+
+# --- dpkg cannot answer: refuse before any write ------------------------------------
+
+for v in S W; do
+  new_env "dpkgfail-$v" --codename forky
+  before="$(tree_state "$R")"
+  ARC="$(fx_archive "$E/a" --etc --codename trixie)"
+  if [[ $v == S ]]; then STUB_DPKG_S_RC=2 rr "yes\n" "$ARC" etc; else STUB_DPKG_W_RC=2 rr "yes\n" "$ARC" etc; fi
+  t_eq "$RC" "2" "dpkg-query -$v fails: exit 2"
+  t_grep 'package-owned' "$OUT" "dpkg-query -$v fails: says ownership could not be checked"
+  t_nogrep 'apply this phase' "$OUT" "dpkg-query -$v fails: refused before the prompt"
+  t_eq "$(tree_state "$R")" "$before" "dpkg-query -$v fails: target unchanged"
+  t_eq "$(ls -d "$B"/pre-restore/*/etc 2>/dev/null | wc -l)" "0" "dpkg-query -$v fails: nothing written"
+done
 
 # --- staged-file check fails: nothing written -------------------------------------
 
@@ -250,9 +292,11 @@ t_grep 'new release' "$R/etc/fail2ban/jail.conf" "cross: package-owned jail.conf
 t_file "$R/etc/fail2ban/jail.local" "cross: operator's jail.local restored"
 t_grep 'archive' "$R/etc/ssh/sshd_config" "cross: unowned sshd_config restored"
 t_eq "$(fr_stat %a "$R/etc/ufw/user.rules")" "644" "cross: same-content package file keeps its mode"
+t_nofile "$R/etc/systemd/system/ssh.service" "cross: old copy of a packaged unit not restored"
 review="$(section 'review by hand:' "$OUT")"
 t_eq "$review" "    etc/fail2ban/jail.conf
-    etc/ufw/user.rules" "cross: package-owned paths that differ (paths only) under review by hand"
+    etc/systemd/system/ssh.service
+    etc/ufw/user.rules" "cross: package-owned paths and packaged-unit copies (paths only) under review by hand"
 t_eq "$(section 'differs, not restored:' "$OUT" | grep -c -x '    etc/fail2ban/jail.conf')" "0" \
   "cross: a review path is not listed twice"
 t_grep '^sshd -t$' "$CALLS" "cross: post-write checks still run"

@@ -559,8 +559,12 @@ rr_run_phase() {
 }
 
 # rr_is_pkg_owned <host-abs-path>: 0 when the HOST's dpkg database lists the
-# path as a package's file or conffile. The path has no ROOT prefix: it is
-# what dpkg knows it as. Files the operator created are not package-owned.
+# path as a package's file or conffile, 1 when it does not, 2 when dpkg could
+# not answer (dpkg-query -S exit >= 2, or the Conffiles listing failed).
+# Callers must treat 2 as "unknown" and refuse: reading it as "not owned"
+# would let an old release's package file overwrite the new one. The path
+# has no ROOT prefix: it is what dpkg knows it as. Files the operator
+# created are not package-owned.
 #
 # dpkg-query -S takes a pattern, not a path: a name holding * ? [ or \ is a
 # glob that can match other files. So those characters are escaped (which
@@ -570,12 +574,14 @@ rr_run_phase() {
 # The Conffiles listing is read once per run (cached in $WORK) and matched
 # exactly too: " <path> <md5>[ obsolete|remove-on-upgrade]".
 rr_is_pkg_owned() {
-  local p=$1 pat out cf
+  local p=$1 pat out cf rc=0
   pat=${p//\\/\\\\}
   pat=${pat//\*/\\*}
   pat=${pat//\?/\\?}
   pat=${pat//\[/\\[}
-  out="$(dpkg-query -S "$pat" 2> /dev/null)" || true
+  out="$(dpkg-query -S "$pat" 2> /dev/null)" || rc=$?
+  # 1 is "no path found"; anything higher is dpkg failing.
+  if (( rc > 1 )); then return 2; fi
   if [[ -n "$out" ]] && RR_P="$p" awk '
       {
         p = ENVIRON["RR_P"]; n = length($0) - length(p) - 2
@@ -589,10 +595,19 @@ rr_is_pkg_owned() {
   fi
   if [[ -n "$WORK" && -d "$WORK" ]]; then
     cf="$WORK/conffiles"
-    if [[ ! -f "$cf" ]]; then dpkg-query -W -f='${Conffiles}\n' > "$cf" 2> /dev/null || true; fi
+    # Cached only when the listing succeeded, so a failure is never
+    # remembered as "no conffiles".
+    if [[ ! -f "$cf" ]]; then
+      if ! dpkg-query -W -f='${Conffiles}\n' > "$cf.part" 2> /dev/null; then
+        rm -f -- "$cf.part"
+        return 2
+      fi
+      mv -f -- "$cf.part" "$cf"
+    fi
     rr_conffile_match "$p" < "$cf"
   else
-    { dpkg-query -W -f='${Conffiles}\n' 2> /dev/null || true; } | rr_conffile_match "$p"
+    out="$(dpkg-query -W -f='${Conffiles}\n' 2> /dev/null)" || return 2
+    rr_conffile_match "$p" <<< "$out"
   fi
 }
 
@@ -900,7 +915,8 @@ RR_ETC_ALLOW=(
   sysctl.d/ security/limits.d/ modprobe.d/ apparmor.d/local/
 )
 RR_ETC_REVIEW=()     # package-owned paths that differ: not copied, listed
-RR_ETC_UNITS=()      # units this phase enabled (the services phase restarts them)
+RR_ETC_UNITS=()      # units this run's after step enabled (for rr_etc_rolledback;
+                     # services recomputes its own list, as it may run later)
 RR_ETC_RELOADED=0    # the after step ran daemon-reload
 RR_ETC_DOCKER=0      # the after step restarted docker
 
@@ -948,6 +964,11 @@ rr_etc_same() {
 # rr_etc_list: the allowlisted paths to restore.
 #   - Units under systemd/system/ are dropped when a package owns them on
 #     this host (in both modes; dpkg -S misses operator units).
+#   - Cross mode: a unit file under systemd/system/ whose name the host also
+#     ships under lib/ or usr/lib/systemd/system/ is a full copy of a
+#     packaged unit (dpkg does not list it). It would override the new
+#     release's unit with the old release's (for ssh.service, a lockout
+#     risk), so it is dropped and listed for review.
 #   - Cross mode: any other allowlisted non-directory is dropped when it
 #     differs (content, mode or owner; see rr_etc_same) and a package owns it
 #     here. Ownership is asked only for paths that differ: copying an
@@ -955,13 +976,15 @@ rr_etc_same() {
 #     fail2ban/ would take minutes. Directories are never
 #     asked about (dpkg owns /etc/fail2ban itself; that must not drop it).
 #   - Dropped paths that differ go to RR_ETC_REVIEW, listed by the preview.
+#   - If dpkg cannot answer (rr_is_pkg_owned status 2), the list fails and
+#     the engine refuses the phase before anything is written.
 #   - Each missing ancestor of a kept path (below etc/) is listed too: rsync
 #     creates a missing parent without itemizing it, so rollback could not
 #     remove it. Listed, it is logged as created, and gets the archive's
 #     mode. Parents that exist are never listed (their modes stay as they
 #     are), and neither is etc itself.
 rr_etc_list() {
-  local p a b="${ROOT%/}"
+  local p a n own b="${ROOT%/}"
   local -a keep=()
   local -A seen=()
   RR_ETC_REVIEW=()
@@ -970,13 +993,25 @@ rr_etc_list() {
       keep+=("$p")
       continue
     fi
+    own=1
     if [[ "$p" == etc/systemd/system/* ]]; then
-      if rr_is_pkg_owned "/$p"; then
-        if ! rr_etc_same "$p"; then RR_ETC_REVIEW+=("$p"); fi
-        continue
+      n="${p#etc/systemd/system/}"
+      if [[ "$MODE" == cross && "$n" != */* ]] \
+         && [[ -e "$b/lib/systemd/system/$n" || -L "$b/lib/systemd/system/$n" \
+               || -e "$b/usr/lib/systemd/system/$n" || -L "$b/usr/lib/systemd/system/$n" ]]; then
+        own=0
+      else
+        rr_is_pkg_owned "/$p"; own=$?
       fi
-    elif [[ "$MODE" == cross ]] && ! rr_etc_same "$p" && rr_is_pkg_owned "/$p"; then
-      RR_ETC_REVIEW+=("$p")
+    elif [[ "$MODE" == cross ]] && ! rr_etc_same "$p"; then
+      rr_is_pkg_owned "/$p"; own=$?
+    fi
+    if (( own == 2 )); then
+      echo "etc: dpkg could not say whether /$(rr_log_name "$p") is package-owned; refusing the phase (nothing written)" >&2
+      return 1
+    fi
+    if (( own == 0 )); then
+      if ! rr_etc_same "$p"; then RR_ETC_REVIEW+=("$p"); fi
       continue
     fi
     keep+=("$p")
@@ -1077,8 +1112,9 @@ rr_etc_log_new() {
 
 # rr_etc_after: reload systemd if units were restored, enable the restored
 # units the archive had a *.wants/ link for, restart docker if daemon.json
-# changed, then remind the operator about SSH. "Changed" and "written" are
-# read from the apply log, not the preview. A failure makes the engine roll
+# changed and docker is running, then remind the operator about SSH.
+# "Changed" and "written" are read from the apply log, not the preview. A
+# failure makes the engine roll
 # the phase back (the links enable created are logged, so they go too).
 rr_etc_after() {
   local log="$PRE_DIR/etc.log" p n u w snap rc=0
@@ -1129,13 +1165,23 @@ rr_etc_after() {
   fi
 
   # So that the projects phase creates volumes under the right data root.
+  # Only a running docker is restarted. On a host where docker is not
+  # installed or not running yet (apt skipped, or its repository has no
+  # build for the new release), a restart would fail and roll back the
+  # whole phase, sshd and firewall config included, for a file docker reads
+  # anyway when it starts.
   if grep -q -x -E '>f\S* etc/docker/daemon\.json' "$log" 2> /dev/null; then
-    RR_ETC_DOCKER=1
-    if ! systemctl restart docker; then
-      echo "etc: systemctl restart docker FAILED with the restored daemon.json" >&2
-      return 1
+    if systemctl is-active --quiet docker; then
+      RR_ETC_DOCKER=1
+      if ! systemctl restart docker; then
+        echo "etc: systemctl restart docker FAILED with the restored daemon.json" >&2
+        return 1
+      fi
+      echo "etc: docker restarted (daemon.json changed)"
+    else
+      echo "etc: daemon.json changed; docker is not running, so not restarted. It"
+      echo "     reads the restored daemon.json when it starts (the services phase)."
     fi
-    echo "etc: docker restarted (daemon.json changed)"
   fi
 
   if grep -q -E '^\S+ etc/ssh/' "$log" 2> /dev/null; then

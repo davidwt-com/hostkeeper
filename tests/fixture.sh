@@ -28,7 +28,8 @@
 #         --etc                 adds the /etc content the etc phase works on
 #                               (see _fx_etc_archive): allowlisted files,
 #                               never-restore files, systemd units with
-#                               .wants links, and an alias unit link
+#                               .wants links, an alias unit link, and a
+#                               copy of the packaged ssh.service
 #
 #   fx_root <dir> [--codename C] [--etc]
 #       builds a target tree (the "fresh host") to restore into. --etc adds
@@ -136,6 +137,10 @@ ExecStart=/usr/local/sbin/bar'
   ln -s /etc/systemd/system/foo.service "$s/etc/systemd/system/multi-user.target.wants/foo.service"
   ln -s /etc/systemd/system/bar.service "$s/etc/systemd/system/multi-user.target.wants/bar.service"
   ln -s /lib/systemd/system/ssh.service "$s/etc/systemd/system/sshd.service"
+  # A full copy of a packaged unit placed in /etc (dpkg does not list it):
+  # the host ships ssh.service under usr/lib/systemd/system (_fx_etc_root).
+  _fx_file "$s/etc/systemd/system/ssh.service" 644 '[Service]
+ExecStart=/usr/sbin/sshd -D # archive release copy'
 }
 
 # _fx_etc_root <dir>: the host's side: every never-restore file differs from
@@ -159,6 +164,8 @@ _fx_etc_root() {
   _fx_file "$d/etc/sudoers.d/README" 440 'readme'
   chmod 750 "$d/etc/sudoers.d"
   mkdir -p "$d/etc/systemd/system"
+  _fx_file "$d/usr/lib/systemd/system/ssh.service" 644 '[Service]
+ExecStart=/usr/sbin/sshd -D # packaged, new release'
 }
 
 fx_archive() {
