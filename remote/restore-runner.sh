@@ -1145,8 +1145,11 @@ rr_etc_after() {
       echo "etc: the old SSH host keys are back, so the known_hosts entry your"
       echo "     workstation accepted for the fresh box no longer matches. Run this on"
       echo "     your workstation (this runner never runs it):"
-      echo "    ssh-keygen -R <host>"
+    else
+      echo "etc: this run did not change the SSH host keys. Only if your workstation"
+      echo "     reports a host key mismatch, run this on it (this runner never runs it):"
     fi
+    echo "    ssh-keygen -R <host>"
   fi
   return 0
 }
