@@ -271,6 +271,58 @@ STUB_SS_FAIL=1 rr "yes\n" "$ARC" etc
 t_grep 'could not tell which ports sshd uses' "$OUT" "ufw gate, ports unknown: says so"
 t_nofile "$R/etc/ufw" "ufw gate, ports unknown: nothing written under etc/ufw"
 
+# --- ufw: before/after rules are restored only when identical to the host's -------
+#
+# They run around the user rules (before.rules ahead of them), and a drop or a
+# jump there can shut ssh out without naming its port, which the gate cannot
+# tell from the stock rules. So the archive's copy is written only when it is
+# byte-identical to the host's; otherwise it is refused, and the gate reads
+# the host's own copy with the archive's user rules.
+
+BADDR="$(printf '%d.%d.%d.%d' 198 51 100 7)"
+HOST_BEFORE='-A ufw-before-input -i lo -j ACCEPT'
+for case in "source-only|-A ufw-before-input ! -s $BADDR -j DROP" \
+            "portless-drop|-A ufw-before-input -p tcp -j DROP" \
+            "jump|-A ufw-before-input -j my-chain"; do
+  lb="ufw before.rules (${case%%|*})"
+  new_env "ufw-before-${case%%|*}"
+  _fx_file "$R/etc/ufw/before.rules" 640 "$HOST_BEFORE"
+  host0="$(sha256sum < "$R/etc/ufw/before.rules")"
+  mkdir -p "$E/ov/etc/ufw"
+  _fx_file "$E/ov/etc/ufw/before.rules" 640 "${case#*|}"
+  ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
+  rr "yes\n" "$ARC" etc
+  t_eq "$RC" "0" "$lb: exit 0"
+  t_eq "$(sha256sum < "$R/etc/ufw/before.rules")" "$host0" "$lb: the host's before.rules stays"
+  t_grep '^  refused: etc/ufw/before\.rules \(differs from this host' "$OUT" "$lb: listed as refused"
+  t_nogrep '^  [>c.][^ ]* etc/ufw/before\.rules$' "$OUT" "$lb: not among the changes"
+  t_eq "$(grep -c 'etc/ufw/before\.rules' <(section 'differs, not restored:' "$OUT"))" "0" "$lb: not listed twice"
+  t_grep '^etc: incomplete: .*ufw before/after rules not restored' "$OUT" "$lb: incomplete"
+  t_file "$R/etc/ufw/user.rules" "$lb: user.rules restored (the gate passes with the host's before.rules)"
+  t_nogrep "$FX_SENTINEL" "$OUT" "$lb: no file contents"
+done
+
+# Byte-identical (only the mode differs): written, as before.
+new_env ufw-before-same
+_fx_file "$R/etc/ufw/before.rules" 640 "$HOST_BEFORE"
+mkdir -p "$E/ov/etc/ufw"
+_fx_file "$E/ov/etc/ufw/before.rules" 600 "$HOST_BEFORE"
+ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
+rr "yes\n" "$ARC" etc
+t_grep '^  \.f[^ ]* etc/ufw/before\.rules$' "$OUT" "ufw before.rules identical: among the changes (attributes only)"
+t_eq "$(fr_stat %a "$R/etc/ufw/before.rules")" "600" "ufw before.rules identical: written"
+t_nogrep 'refused: etc/ufw' "$OUT" "ufw before.rules identical: nothing of ufw refused"
+t_nogrep 'ufw before/after rules not restored' "$OUT" "ufw before.rules identical: not incomplete for it"
+
+# The host has none: the archive's cannot be compared, so it is refused too.
+new_env ufw-before-nohost
+mkdir -p "$E/ov/etc/ufw"
+_fx_file "$E/ov/etc/ufw/after6.rules" 640 "-A ufw6-after-input -j DROP"
+ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
+rr "yes\n" "$ARC" etc
+t_nofile "$R/etc/ufw/after6.rules" "ufw after6.rules the host lacks: not written"
+t_grep '^  refused: etc/ufw/after6\.rules \(' "$OUT" "ufw after6.rules the host lacks: listed as refused"
+
 # --- ssh: the configuration as written must pass the services phase's gate --------
 #
 # A reboot, or a package upgrade restarting ssh, before services would start

@@ -2078,6 +2078,7 @@ RR_ETC_ALLOW=(
 RR_ETC_REVIEW=()     # package-owned paths that differ: not copied, listed
 RR_ETC_UFW_REFUSED=()  # ufw paths not restored: their rules would not admit ssh
 RR_ETC_UFW_MSG=()    # the ufw gate's warning lines, for the preview
+RR_ETC_UFW_AROUND=() # ufw before/after rules not restored: they differ from the host's
 RR_ETC_UNITS=()      # units this run's after step enabled (for rr_etc_rolledback;
                      # services recomputes its own list, as it may run later)
 RR_ETC_RELOADED=0    # the after step ran daemon-reload
@@ -2191,9 +2192,33 @@ rr_etc_list() {
   # is written. Unchanged ufw files are not gated: copying them changes
   # nothing, and a host whose own rules the gate cannot vouch for (a source-
   # restricted ssh rule) would otherwise never finish this phase.
-  RR_ETC_UFW_REFUSED=() RR_ETC_UFW_MSG=()
+  #
+  # The rules ufw loads around user.rules come first, though: before.rules
+  # runs ahead of the user chains and decides first, and a drop or a jump
+  # there can shut ssh out without naming its port (a drop for all but one
+  # source, a port-less drop, a jump to another chain). The gate cannot tell
+  # those from the stock rules (ufw-not-local itself ends in a plain DROP),
+  # so the archive's before.rules, after.rules, before6.rules and
+  # after6.rules are kept only when byte-identical to this host's (rr_same;
+  # copying them then changes at most mode and owner). One that differs, or
+  # that this host lacks, is left out (RR_ETC_UFW_AROUND, listed by
+  # rr_etc_preview) and the phase is incomplete; the gate then reads this
+  # host's own copies with the archive's user rules.
+  RR_ETC_UFW_REFUSED=() RR_ETC_UFW_MSG=() RR_ETC_UFW_AROUND=()
   local ufwchg=0
   local -a rest=()
+  for p in "${keep[@]}"; do
+    case "$p" in
+      etc/ufw/before.rules|etc/ufw/after.rules|etc/ufw/before6.rules|etc/ufw/after6.rules)
+        if ! rr_same "$STAGE/$p" "$b/$p"; then RR_ETC_UFW_AROUND+=("$p"); continue; fi ;;
+    esac
+    rest+=("$p")
+  done
+  keep=("${rest[@]}")
+  rest=()
+  if [[ ${#RR_ETC_UFW_AROUND[@]} -gt 0 ]]; then
+    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ufw before/after rules not restored (they differ from this host's)"
+  fi
   for p in "${keep[@]}"; do
     if [[ "$p" == etc/ufw || "$p" == etc/ufw/* || "$p" == etc/default/ufw ]] \
        && [[ ! -d "$STAGE/$p" || -L "$STAGE/$p" ]] && ! rr_etc_same "$p"; then
@@ -2209,7 +2234,7 @@ rr_etc_list() {
       fi
     done
     keep=("${rest[@]}")
-    RR_INCOMPLETE="ufw config not restored (its rules would not admit ssh)"
+    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ufw config not restored (its rules would not admit ssh)"
   fi
 
   for p in "${keep[@]}"; do
@@ -2288,6 +2313,14 @@ rr_etc_preview() {
       echo "  refused: $(rr_log_name "$p") (its ufw rules would not admit ssh)"
     done
   fi
+  if [[ ${#RR_ETC_UFW_AROUND[@]} -gt 0 ]]; then
+    echo "  ufw: the archive's before/after rules differ from this host's. ufw loads them around its"
+    echo "       user rules, and a drop or jump there can shut ssh out without naming its port, so"
+    echo "       they are restored only when identical; this host's own stay. Compare by hand:"
+    for p in "${RR_ETC_UFW_AROUND[@]}"; do
+      echo "  refused: $(rr_log_name "$p") (differs from this host's copy; review by hand)"
+    done
+  fi
   if [[ ${#RR_ETC_REVIEW[@]} -gt 0 ]]; then
     echo "  review by hand: package-owned on this host and different in the archive; not copied"
     for p in "${RR_ETC_REVIEW[@]}"; do echo "    $(rr_log_name "$p")"; done
@@ -2297,7 +2330,8 @@ rr_etc_preview() {
   all="$(mktemp "$WORK/etc.all.XXXXXX")" || return 1
   rest="$(mktemp "$WORK/etc.rest.XXXXXX")" || return 1
   { cat -- "$RR_LIST"; if [[ ${#RR_ETC_REVIEW[@]} -gt 0 ]]; then printf '%s\0' "${RR_ETC_REVIEW[@]}"; fi
-    if [[ ${#RR_ETC_UFW_REFUSED[@]} -gt 0 ]]; then printf '%s\0' "${RR_ETC_UFW_REFUSED[@]}"; fi; } \
+    if [[ ${#RR_ETC_UFW_REFUSED[@]} -gt 0 ]]; then printf '%s\0' "${RR_ETC_UFW_REFUSED[@]}"; fi
+    if [[ ${#RR_ETC_UFW_AROUND[@]} -gt 0 ]]; then printf '%s\0' "${RR_ETC_UFW_AROUND[@]}"; fi; } \
     | LC_ALL=C sort -zu > "$excl" || return 1
   (cd "$STAGE" && find etc -print0) | LC_ALL=C sort -zu > "$all" || return 1
   LC_ALL=C comm -z -23 -- "$all" "$excl" > "$rest" || return 1
@@ -3379,7 +3413,10 @@ rr_ufw_v6() {
 # The rules ufw loads around these, before.rules and after.rules (before6 and
 # after6 for user6.rules), block when any DROP or REJECT in them names the
 # port as a destination port, but for a known protocol other than tcp; one
-# that is a symlink blocks too.
+# that is a symlink blocks too. A port-less drop or a jump there is not
+# judged (the stock files have both): the etc phase never writes an
+# archive's copy of these files that differs from the host's own
+# (rr_etc_list), so what this reads is the host's.
 RR_UFW_NOT_TCP="udp udplite icmp ipv6-icmp icmpv6 sctp dccp esp ah gre 17 1 58 132 33 50 51 47 136"
 rr_ufw_allows() {
   local d="${RR_UFW_BASE:-${ROOT%/}}/etc/ufw" f="${RR_UFW_BASE:-${ROOT%/}}/etc/ufw/$1" v="" x

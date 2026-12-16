@@ -277,6 +277,13 @@ Phases, in this order:
      `--client-addr` is missing, this run's `ssh/` paths are put back as
      they were before the phase and listed as refused, and the phase is
      `incomplete`; the rest stays restored.
+   - Firewall: `ufw/before.rules`, `after.rules`, `before6.rules` and
+     `after6.rules` are restored only when byte-identical to the host's
+     own copies. ufw loads them around the user rules, and a drop or jump
+     there can shut ssh out without naming its port. One that differs is
+     not written; it is listed for review by hand and the phase is
+     `incomplete`. The ufw gate then reads the host's own copies with the
+     archive's user rules.
    - Restored unpackaged systemd units: `systemctl daemon-reload`, and the
      ones that had a `*.wants/` link in the archive are enabled.
    - If `docker/daemon.json` changed, docker is restarted here, so the
