@@ -71,6 +71,12 @@
 #         --project-owned-file PATH NAME:ID  (repeatable) a file member whose
 #                               header records owner and group NAME with id ID
 #         --no-compose          leaves the compose file out
+#         --overlay DIR         copies DIR's contents over the archive's tree
+#                               last (cp -a, so modes are kept), before the
+#                               mtimes are pinned: a file there adds to or
+#                               replaces the fixture's (pkg-selections.txt, an
+#                               etc/ drop-in). Only the paths host-backup
+#                               archives (see above) end up in the archive
 #
 #   fx_root <dir> [--codename C] [--etc] [--apt] [--accounts]
 #       builds a target tree (the "fresh host") to restore into. --etc adds
@@ -351,7 +357,7 @@ fx_archive() {
   local apt=0 pkglist=1 accounts=0 wrapper=0
   local src nest m x own grp
   local -a homeown=() pvols=() proots=() pfiles=() pghosts=() ms=()
-  local pdir="" nocompose=0
+  local pdir="" nocompose=0 overlay=""
   local -a members=()
   shift
   while [[ $# -gt 0 ]]; do
@@ -380,6 +386,7 @@ fx_archive() {
       --project-file) pfiles+=("$2"); shift 2 ;;
       --project-owned-file) pghosts+=("$2 $3"); shift 3 ;;
       --no-compose) nocompose=1; shift ;;
+      --overlay) overlay=$2; shift 2 ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -517,6 +524,7 @@ fx_archive() {
     x="${m%% *}"
     if [[ ! -d "$src/home/$x" ]]; then _fx_file "$src/home/$x/$x.txt" 644 "file of $x"; fi
   done
+  if [[ -n "$overlay" ]]; then cp -a -- "$overlay/." "$src/" || return 1; fi
 
   _fx_settle "$src"
   # Only the paths host-backup names, so (as there) usr/, usr/local/, var/
