@@ -60,6 +60,17 @@
 #                               records owner and group NAME root with
 #                               id 999, as a container's uid does)
 #         --wrapper             adds usr/local/sbin/claude-maint
+#         --projects-root DIR   (repeatable) puts the nested app archive under
+#                               DIR/app/ instead of var/backups/hostkeeper/app/
+#                               (each DIR gets a copy)
+#         --project-dir DIR     the compose file's directory in the nested
+#                               archive (default root/app); like the next
+#                               three, it builds the archive as
+#                               --project-volume does
+#         --project-file PATH   (repeatable) one more file member at PATH
+#         --project-owned-file PATH NAME:ID  (repeatable) a file member whose
+#                               header records owner and group NAME with id ID
+#         --no-compose          leaves the compose file out
 #
 #   fx_root <dir> [--codename C] [--etc] [--apt] [--accounts]
 #       builds a target tree (the "fresh host") to restore into. --etc adds
@@ -339,7 +350,8 @@ fx_archive() {
   local dir=$1 id=debian codename=trixie osr=file usrlib=0 lsb=0 debver=0 debsrc=0 srclist=0 etc=0
   local apt=0 pkglist=1 accounts=0 wrapper=0
   local src nest m x own grp
-  local -a homeown=() pvols=()
+  local -a homeown=() pvols=() proots=() pfiles=() pghosts=() ms=()
+  local pdir="" nocompose=0
   local -a members=()
   shift
   while [[ $# -gt 0 ]]; do
@@ -363,6 +375,11 @@ fx_archive() {
       --home-owner) homeown+=("$2 $3 $4"); shift 4 ;;
       --project-volume) pvols+=("$2"); shift 2 ;;
       --wrapper) wrapper=1; shift ;;
+      --projects-root) proots+=("$2"); shift 2 ;;
+      --project-dir) pdir=$2; shift 2 ;;
+      --project-file) pfiles+=("$2"); shift 2 ;;
+      --project-owned-file) pghosts+=("$2 $3"); shift 3 ;;
+      --no-compose) nocompose=1; shift ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -437,37 +454,57 @@ fx_archive() {
   # cron
   _fx_file "$src/var/spool/cron/crontabs/alice" 600 '0 3 * * * true'
 
-  # The newest archive of one compose project, nested as host-backup takes it.
+  # The newest archive of one compose project, nested as host-backup takes it,
+  # placed under each projects root (default var/backups/hostkeeper).
   nest="$(mktemp -d "$dir/.nest.XXXXXX")"
-  _fx_file "$nest/root/app/docker-compose.yml" 644 'services: {}'
-  mkdir -p "$src/var/backups/hostkeeper/app"
-  if [[ ${#pvols[@]} -eq 0 ]]; then
+  if [[ ${#proots[@]} -eq 0 ]]; then proots=(var/backups/hostkeeper); fi
+  if [[ ${#pvols[@]} -eq 0 && ${#pfiles[@]} -eq 0 && ${#pghosts[@]} -eq 0 && -z "$pdir" && $nocompose -eq 0 ]]; then
+    _fx_file "$nest/root/app/docker-compose.yml" 644 'services: {}'
     _fx_settle "$nest"
-    tar -czf "$src/var/backups/hostkeeper/app/20261130-020000.tar.gz" --sort=name --owner=0 --group=0 --numeric-owner -C "$nest" root
+    tar -czf "$dir/.nest.tar.gz" --sort=name --owner=0 --group=0 --numeric-owner -C "$nest" root
   else
-    _fx_file "$nest/root/app/conf/app.conf" 640 'listen 8080'
-    chmod 750 "$nest/root/app/conf"
+    pdir=${pdir:-root/app}
+    ms=()
+    if [[ $nocompose -eq 0 ]]; then
+      _fx_file "$nest/$pdir/docker-compose.yml" 644 'services: {}'
+      ms+=("$pdir/docker-compose.yml")
+    fi
+    _fx_file "$nest/$pdir/conf/app.conf" 640 'listen 8080'
+    chmod 750 "$nest/$pdir/conf"
+    ms+=("$pdir/conf")
+    for x in "${pfiles[@]}"; do
+      _fx_file "$nest/$x" 644 "project file $x"
+      ms+=("$x")
+    done
+    for x in "${pghosts[@]}"; do _fx_file "$nest/${x% *}" 644 "owned file ${x% *}"; done
     for x in "${pvols[@]}"; do
       _fx_file "$nest/var/lib/docker/volumes/$x/_data/data.txt" 644 "volume $x data"
       _fx_file "$nest/var/lib/docker/volumes/$x/_data/sub/more.txt" 644 "volume $x more"
       _fx_file "$nest/var/lib/docker/volumes/$x/_data/db.dat" 600 "volume $x db"
       chmod 700 "$nest/var/lib/docker/volumes/$x/_data"
+      ms+=("var/lib/docker/volumes/$x/_data")
     done
     _fx_settle "$nest"
     (
       cd "$nest" || exit 1
-      ms=(root/app/docker-compose.yml root/app/conf)
-      for x in "${pvols[@]}"; do ms+=("var/lib/docker/volumes/$x/_data"); done
       tar -cf "$dir/.nest.tar" --sort=name --owner=0 --group=0 --numeric-owner \
         --exclude='var/lib/docker/volumes/*/_data/db.dat' -- "${ms[@]}"
       for x in "${pvols[@]}"; do
         tar -rf "$dir/.nest.tar" --owner=root:999 --group=root:999 -- "var/lib/docker/volumes/$x/_data/db.dat"
       done
+      for x in "${pghosts[@]}"; do
+        tar -rf "$dir/.nest.tar" --owner="${x#* }" --group="${x#* }" -- "${x% *}"
+      done
     ) || return 1
-    gzip -n -c "$dir/.nest.tar" > "$src/var/backups/hostkeeper/app/20261130-020000.tar.gz"
+    gzip -n -c "$dir/.nest.tar" > "$dir/.nest.tar.gz"
     rm -f "$dir/.nest.tar"
   fi
   rm -rf "$nest"
+  for x in "${proots[@]}"; do
+    mkdir -p "$src/$x/app"
+    cp "$dir/.nest.tar.gz" "$src/$x/app/20261130-020000.tar.gz"
+  done
+  rm -f "$dir/.nest.tar.gz"
 
   if [[ $apt -eq 1 ]]; then
     _fx_apt_archive "$src" "$codename"
@@ -484,10 +521,10 @@ fx_archive() {
   _fx_settle "$src"
   # Only the paths host-backup names, so (as there) usr/, usr/local/, var/
   # and var/spool/ are not members and get whatever mode extraction gives them.
-  for m in etc root usr/local/sbin var/spool/cron home \
-           var/backups/hostkeeper/app/20261130-020000.tar.gz pkg-selections.txt usr/lib/os-release; do
+  for m in etc root usr/local/sbin var/spool/cron home pkg-selections.txt usr/lib/os-release; do
     if [[ -e "$src/$m" || -L "$src/$m" ]]; then members+=("$m"); fi
   done
+  for x in "${proots[@]}"; do members+=("$x/app/20261130-020000.tar.gz"); done
   if [[ ${#homeown[@]} -eq 0 ]]; then
     (cd "$src" && tar -czf "$dir/$FX_NAME" --sort=name --owner=0 --group=0 --numeric-owner -- "${members[@]}")
   else

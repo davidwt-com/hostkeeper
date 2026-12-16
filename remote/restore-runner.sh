@@ -2163,7 +2163,9 @@ rr_phase_etc() { rr_run_phase etc; }
 # host-backup, holds what the wrapper's compose-backup took: each named
 # volume's mountpoint (.../volumes/<name>/_data) and the project's files
 # (compose and env files, bind-mounted config under the project directory),
-# all as absolute paths with the leading / stripped. A volume is restored
+# all as absolute paths with the leading / stripped. Project files are
+# confined to the project directory and owned by name; volume data keeps its
+# numbers (see rr_projects_sort). A volume is restored
 # into the mountpoint docker reports for a volume of that name, made with
 # docker volume create (never by hand); every other path goes back where it
 # was. The engine's own list copies from the staging root, which these are
@@ -2172,10 +2174,6 @@ rr_phase_etc() { rr_run_phase etc; }
 # the rollback are the engine's own. Rollback also removes the volumes this
 # run created ($PRE_DIR/projects.volumes, see rr_projects_rolledback).
 
-# Where the OLD host's wrapper kept its per-project archives (its BACKUP_ROOT,
-# which host-backup archived as is): a path inside the host archive, not this
-# run's --backup-root.
-RR_PROJ_DIR=var/backups/hostkeeper
 # Names from the archive are untrusted: only a project name matching this
 # becomes a file name here, and only a volume name matching docker's own rule
 # for volume names reaches docker.
@@ -2185,56 +2183,110 @@ RR_VOL_NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_.-]+$'
 RR_PROJ_RESERVED=(host restore pre-restore)
 RR_COMPOSE_FILES=(docker-compose.yml docker-compose.yaml compose.yml compose.yaml)
 
+RR_PROJ_DIR=""      # where the nested archives are, relative to $STAGE ("": none)
 RR_PROJ=()          # valid project names with an archive, in order
 RR_PROJ_NOTES=()    # refusal and note lines for the preview
-RR_PROJ_REFUSED=0   # project directories not restored
+RR_PROJ_REFUSED=0   # projects not restored
+RR_PROJ_PATHS=0     # paths refused inside restored projects
+RR_PROJ_PLACES=0    # >1: archives in that many places, so none restored
 RR_VOL=()           # volumes to restore (valid names, each once), in order
 RR_VOL_OK=()        # those the preview did not refuse
 RR_VOL_DONE=()      # those the apply restored
 RR_VOL_REFUSED=0    # volumes not restored
 RR_DOCKER=""        # "" (no volumes), active, or inactive (started on yes)
 
-# rr_projects_find: RR_PROJ and RR_PROJ_ARC[<proj>], the newest archive (by
-# its timestamp name) in each $STAGE/$RR_PROJ_DIR/<proj>/. A directory with an
-# invalid name, or with no archive, is noted and counted as refused.
+# rr_projects_find: where the nested project archives are, and which. The
+# place is found, not assumed: the old host's wrapper may have had another
+# BACKUP_ROOT than this run's. Every archive-shaped file, <dir>/<proj>/
+# YYYYMMDD-HHMMSS.tar.gz with a valid <proj>, outside the trees the other
+# phases restore (etc, home, root, usr/local/sbin, var/spool/cron) is one;
+# when all of them share one <dir>, that is RR_PROJ_DIR. Several different
+# ones are listed and refused, as which was the old backup root is not clear
+# (RR_PROJ_PLACES); none means the archive holds no project. Then RR_PROJ and
+# RR_PROJ_ARC[<proj>] (the newest archive, by its timestamp name) for each
+# <proj> there; an invalid name, or a directory with no archive, is noted and
+# counted as refused.
 rr_projects_find() {
-  local base="$STAGE/$RR_PROJ_DIR" p a r newest
+  local base a pd proj d r newest
+  local -A dirs=()
   declare -gA RR_PROJ_ARC=()
-  RR_PROJ=() RR_PROJ_NOTES=() RR_PROJ_REFUSED=0
-  [[ -d "$base" && ! -L "$base" ]] || return 0
-  while IFS= read -r -d '' p; do
+  RR_PROJ=() RR_PROJ_NOTES=() RR_PROJ_REFUSED=0 RR_PROJ_PLACES=0 RR_PROJ_DIR=""
+  [[ -d "$STAGE" ]] || return 0
+  while IFS= read -r -d '' a; do
+    pd="${a%/*}"
+    [[ "$pd" == */* ]] || continue
+    proj="${pd##*/}" d="${pd%/*}"
+    [[ "$proj" =~ $RR_PROJ_NAME_RE ]] || continue
     for r in "${RR_PROJ_RESERVED[@]}"; do
-      if [[ "$p" == "$r" ]]; then continue 2; fi
+      if [[ "$proj" == "$r" ]]; then continue 2; fi
     done
-    if [[ ! "$p" =~ $RR_PROJ_NAME_RE ]]; then
-      RR_PROJ_NOTES+=("  refused: project directory $(rr_log_name "$p"): not a valid project name; not restored")
+    dirs[$d]=1
+  done < <(cd "$STAGE" && find . \( -path ./etc -o -path ./home -o -path ./root -o -path ./usr/local/sbin \
+             -o -path ./var/spool/cron -o -path ./.work -o -path ./.projects \) -prune \
+             -o -type f -regextype posix-extended -regex '.*/[0-9]{8}-[0-9]{6}\.tar\.gz' -printf '%P\0')
+  (( ${#dirs[@]} > 0 )) || return 0
+  if (( ${#dirs[@]} > 1 )); then
+    RR_PROJ_PLACES=${#dirs[@]}
+    RR_PROJ_NOTES+=("  refused: project archives in ${#dirs[@]} places; which was the old host's backup root is not clear, so no project is restored:")
+    while IFS= read -r -d '' d; do RR_PROJ_NOTES+=("    /$(rr_log_name "$d")/"); done \
+      < <(printf '%s\0' "${!dirs[@]}" | LC_ALL=C sort -z)
+    return 0
+  fi
+  for d in "${!dirs[@]}"; do RR_PROJ_DIR=$d; done
+  base="$STAGE/$RR_PROJ_DIR"
+  [[ -d "$base" && ! -L "$base" ]] || return 0
+  while IFS= read -r -d '' proj; do
+    for r in "${RR_PROJ_RESERVED[@]}"; do
+      if [[ "$proj" == "$r" ]]; then continue 2; fi
+    done
+    if [[ ! "$proj" =~ $RR_PROJ_NAME_RE ]]; then
+      RR_PROJ_NOTES+=("  refused: project directory $(rr_log_name "$proj"): not a valid project name; not restored")
       RR_PROJ_REFUSED=$((RR_PROJ_REFUSED + 1))
       continue
     fi
     newest=""
-    for a in "$base/$p"/*.tar.gz; do
+    for a in "$base/$proj"/*.tar.gz; do
       if [[ "${a##*/}" =~ ^[0-9]{8}-[0-9]{6}\.tar\.gz$ && -f "$a" && ! -L "$a" ]]; then newest=$a; fi
     done
     if [[ -z "$newest" ]]; then
-      RR_PROJ_NOTES+=("  refused: project $p: no archive for it in the host archive; not restored")
+      RR_PROJ_NOTES+=("  refused: project $proj: no archive for it in the host archive; not restored")
       RR_PROJ_REFUSED=$((RR_PROJ_REFUSED + 1))
       continue
     fi
-    RR_PROJ+=("$p")
-    RR_PROJ_ARC[$p]=$newest
+    RR_PROJ+=("$proj")
+    RR_PROJ_ARC[$proj]=$newest
   done < <(cd "$base" && find . -mindepth 1 -maxdepth 1 -type d -printf '%P\0' | LC_ALL=C sort -z)
 }
 
-# rr_projects_members <archive>: the archive's member names, NUL-separated,
-# exactly (tar escapes odd bytes in its listing; decoded here), without a
-# trailing / or leading ./ and never "." itself.
+# rr_projects_members <archive>: one NUL record per member,
+# "<name>\0<owner>\0<group>\0<uid>\0<gid>\0": the exact name (tar escapes odd
+# bytes in its listing; decoded here, without a trailing / or leading ./,
+# never "." itself), the owner and group NAMES the header records (tar shows
+# the number when it records none) and the numeric ids. Three listings, read
+# in step: each has one line per member.
 rr_projects_members() {
-  LC_ALL=C tar -tzf "$1" --quoting-style=escape | perl -ne '
-    BEGIN { %m = (n => "\n", t => "\t", r => "\r", a => "\a", b => "\b", f => "\f", v => "\013") }
-    chomp;
-    s{\\([0-7]{3}|.)}{ length($1) == 3 ? chr(oct $1) : exists $m{$1} ? $m{$1} : $1 }ge;
-    s{/+$}{}; s{^(\./)+}{};
-    print "$_\0" if length && $_ ne ".";'
+  local arc=$1 out=$2
+  LC_ALL=C tar -tzf "$arc" --quoting-style=escape > "$out.n" || return 1
+  LC_ALL=C tar -tvzf "$arc" --quoting-style=escape > "$out.v" || return 1
+  LC_ALL=C tar -tvzf "$arc" --quoting-style=escape --numeric-owner > "$out.i" || return 1
+  perl -e '
+    my %m = (n => "\n", t => "\t", r => "\r", a => "\a", b => "\b", f => "\f", v => "\013");
+    open(my $n, "<", $ARGV[0]) or exit 1;
+    open(my $v, "<", $ARGV[1]) or exit 1;
+    open(my $i, "<", $ARGV[2]) or exit 1;
+    while (defined(my $name = <$n>)) {
+      my ($lv, $li) = (scalar <$v>, scalar <$i>);
+      exit 1 unless defined $lv && defined $li;
+      chomp $name;
+      $name =~ s{\\([0-7]{3}|.)}{ length($1) == 3 ? chr(oct $1) : exists $m{$1} ? $m{$1} : $1 }ge;
+      $name =~ s{/+$}{}; $name =~ s{^(\./)+}{};
+      next if $name eq "" || $name eq ".";
+      my ($on, $gn) = split m{/}, (split " ", $lv)[1] // "", 2;
+      my ($ui, $gi) = split m{/}, (split " ", $li)[1] // "", 2;
+      print join("\0", $name, $on // "", $gn // "", $ui // "", $gi // ""), "\0";
+    }
+    exit 1 if defined <$v> || defined <$i>;' -- "$out.n" "$out.v" "$out.i" > "$out" || return 1
+  rm -f -- "$out.n" "$out.v" "$out.i"
 }
 
 # rr_projects_sort <proj>: sort the extracted project's members into
@@ -2245,27 +2297,54 @@ rr_projects_members() {
 #   $WORK/proj.<proj>.vol.<i>  the members under the i-th one, relative to it
 #                            ("." for the directory itself, so the volume
 #                            root gets its archived owner and mode);
-#   $WORK/proj.<proj>.files  every other member, restored to $ROOT. Nothing
-#                            at or under a volume's .../volumes/<name> is in
-#                            it (docker makes that). The members' parents
-#                            that are not members themselves (root/,
-#                            root/app/ ...) are added only when missing on
-#                            the target, or a symlink there (so the engine's
-#                            check refuses it): listed, the one rsync creates
-#                            is logged and so removed by a rollback, and it
-#                            gets the 0755 extraction gave it. One that exists
-#                            keeps its mode: its staged copy carries nothing.
-# Only members that exist in staging are listed (tar skips unsafe names), and
-# a path an earlier project already lists is left to that one ($WORK/
-# proj.claimed), so that no path is written twice in a phase.
+#   $WORK/proj.<proj>.files  the project's own members, restored to $ROOT;
+#   $WORK/proj.<proj>.refused  NUL records "<path>\0<reason>\0", members not
+#                            restored (with everything under them, unlisted);
+#   $WORK/proj.<proj>.void   the reason, when the whole project is refused.
+# The project directory is the directory of the archive's compose file(s)
+# (compose-backup takes them from there). With none, with compose files in
+# several directories, or one at the top, the whole project is refused. Every
+# other member that is not volume data must be inside the project directory
+# (its ancestors are parents, below; those of a volume are docker's, and
+# skipped), must not have a .ssh component (login keys are merged by the
+# keys phase, never replaced), must not be under etc/ (only the etc phase
+# writes there, by its allowlist, with its checks; this covers the spec's
+# never-restore list), and its header's owner and group must each be a NAME
+# this host has, or id 0: the rule the home phase applies, as both are
+# extracted by name, and a name missing here would get the header's number,
+# which may be someone else's on this host (RR_UN, RR_GN: this host's names,
+# from rr_accounts_host). Volume data is exempt (numeric; rr_projects_stage).
+# Parents of kept members that are not members inside the project (root/,
+# root/app/ ...) are added only when missing on the target, or a symlink
+# there (so the engine's check refuses it): listed, the one rsync creates is
+# logged and so removed by a rollback, and it gets the mode extraction gave
+# it (0755, or its archived one). One that exists keeps its mode. Only members
+# that exist in staging are listed (tar skips unsafe names), and a path an
+# earlier project already lists is left to that one ($WORK/proj.claimed), so
+# that no path is written twice in a phase.
 rr_projects_sort() {
   local p=$1
-  RR_X="$STAGE/.projects/$p" RR_T="${ROOT%/}" RR_W="$WORK/proj.$p" RR_C="$WORK/proj.claimed" perl -0 -e '
+  RR_X="$STAGE/.projects/$p" RR_T="${ROOT%/}" RR_W="$WORK/proj.$p" RR_C="$WORK/proj.claimed" \
+  RR_UN="$(printf '%s\n' "${!RR_HU[@]}")" RR_GN="$(printf '%s\n' "${!RR_HG[@]}")" \
+  RR_CF="$(printf '%s\n' "${RR_COMPOSE_FILES[@]}")" perl -e '
     my ($x, $t, $w, $cf) = @ENV{qw(RR_X RR_T RR_W RR_C)};
-    my (@m, %mem, %vol, @vols, %claimed);
-    while (defined(my $n = <STDIN>)) { chomp $n; next if $mem{$n}++; push @m, $n }
-    if (open(my $c, "<", $cf)) { local $/ = "\0"; while (my $n = <$c>) { chomp $n; $claimed{$n} = 1 } }
-    my $exists = sub { -e "$x/$_[0]" || -l "$x/$_[0]" };
+    my %hu = map { $_ => 1 } grep { length } split /\n/, $ENV{RR_UN};
+    my %hg = map { $_ => 1 } grep { length } split /\n/, $ENV{RR_GN};
+    my %compose = map { $_ => 1 } split /\n/, $ENV{RR_CF};
+    my (@m, %mem, %own, %vol, @vols, %claimed);
+    { local $/ = "\0";
+      while (1) {
+        my @r;
+        for (1 .. 5) { my $f = <STDIN>; last unless defined $f; chomp $f; push @r, $f }
+        last unless @r == 5;
+        my $n = shift @r;
+        next if $mem{$n}++;
+        push @m, $n; $own{$n} = [@r];
+      }
+      if (open(my $c, "<", $cf)) { while (my $n = <$c>) { chomp $n; $claimed{$n} = 1 } }
+    }
+    my $write = sub { my $f = shift; open(my $o, ">", $f) or die; print $o map { "$_\0" } @_; close $o or die };
+    my $ancestors = sub { my @c = split m{/}, $_[0]; map { join "/", @c[0 .. $_] } 0 .. $#c - 1 };
     for my $n (@m) {
       next unless $n =~ m{^((?:.*?/)??volumes/([^/]+)/_data)(?:/|$)}s;
       my ($d, $name) = ($1, $2);
@@ -2276,7 +2355,7 @@ rr_projects_sort() {
     }
     my @files;
     MEMBER: for my $n (@m) {
-      next unless $exists->($n);
+      next unless -e "$x/$n" || -l "$x/$n";
       for my $d (@vols) {
         if ($n eq $d) { push @{$vol{$d}{list}}, "."; next MEMBER }
         if (index($n, "$d/") == 0) { push @{$vol{$d}{list}}, substr($n, length($d) + 1); next MEMBER }
@@ -2285,56 +2364,109 @@ rr_projects_sort() {
       }
       push @files, $n;
     }
-    my %keep;
+    my %pd;
     for my $n (@files) {
-      next if $claimed{$n};
+      next unless $n =~ m{(?:^|/)([^/]+)$} && $compose{$1} && -f "$x/$n" && !-l "$x/$n";
+      $pd{$n =~ m{^(.*)/[^/]+$}s ? $1 : ""} = 1;
+    }
+    my $void = !%pd ? "no compose file in its archive"
+             : keys(%pd) > 1 ? "compose files in more than one directory"
+             : exists $pd{""} ? "its compose file is not in a directory" : "";
+    if ($void ne "") {
+      open(my $o, ">", "$w.void") or die; print $o $void; close $o or die;
+      $write->("$w.files"); $write->("$w.refused"); $write->("$w.vols");
+      exit 0;
+    }
+    my ($pd) = keys %pd;
+    my %anc = map { $_ => 1 } $ancestors->($pd);
+    my %vanc = map { $_ => 1 } map { $ancestors->($vol{$_}{top}) } @vols;
+    my (%bad, @refused);
+    for my $n (@files) {
+      next if $vanc{$n} && !$anc{$n};
+      my ($on, $gn, $ui, $gi) = @{$own{$n}};
+      my $why;
+      if (!$anc{$n} && $n ne $pd && index($n, "$pd/") != 0) {
+        $why = "outside the project directory /$pd";
+      } elsif (grep { $_ eq ".ssh" } split m{/}, $n) {
+        $why = "ssh files are never restored from a project";
+      } elsif ($n eq "etc" || index($n, "etc/") == 0) {
+        $why = "under /etc, which only the etc phase restores";
+      } elsif (!(($on !~ /^[0-9]*$/ && $hu{$on}) || $ui eq "0")) {
+        $why = "its owner ($on) is not on this host";
+      } elsif (!(($gn !~ /^[0-9]*$/ && $hg{$gn}) || $gi eq "0")) {
+        $why = "its group ($gn) is not on this host";
+      }
+      next unless defined $why;
+      $bad{$n} = 1;
+      push @refused, [$n, $why];
+    }
+    my %keep;
+    FILE: for my $n (@files) {
+      next if $claimed{$n} || $anc{$n} || $vanc{$n};
+      for my $a ($ancestors->($n), $n) { next FILE if $bad{$a} }
       $keep{$n} = 1;
-      my @c = split m{/}, $n;
-      for my $i (0 .. $#c - 1) {
-        my $a = join "/", @c[0 .. $i];
-        next if $mem{$a} || $keep{$a};
+      for my $a ($ancestors->($n)) {
+        next if $keep{$a} || $claimed{$a};
+        next if $mem{$a} && !$anc{$a};
         next unless -d "$x/$a" && !-l "$x/$a";
         $keep{$a} = 1 if -l "$t/$a" || !-e "$t/$a";
       }
     }
-    open(my $f, ">", "$w.files") or die; print $f map { "$_\0" } sort keys %keep; close $f;
-    open(my $o, ">>", $cf) or die; print $o map { "$_\0" } sort keys %keep; close $o;
+    # Only the topmost refusal is listed: what is under it goes with it.
+    my @top = grep { my $r = $_; !grep { $bad{$_} } $ancestors->($r->[0]) } @refused;
+    $write->("$w.refused", map { @$_ } @top);
+    $write->("$w.files", sort keys %keep);
+    open(my $o, ">>", $cf) or die; print $o map { "$_\0" } sort keys %keep; close $o or die;
     open(my $v, ">", "$w.vols") or die;
     for my $i (0 .. $#vols) {
       my $d = $vols[$i];
       print $v "$d\0$vol{$d}{name}\0";
-      open(my $l, ">", "$w.vol.$i") or die; print $l map { "$_\0" } sort @{$vol{$d}{list}}; close $l;
+      $write->("$w.vol.$i", sort @{$vol{$d}{list}});
     }
-    close $v;' < "$WORK/proj.$p.members"
+    close $v or die;' < "$WORK/proj.$p.members"
 }
 
 # rr_projects_stage: extract each project's archive into $STAGE/.projects/
 # <proj>/, sort its members (rr_projects_sort), and pick the volumes to
 # restore: RR_VOL, RR_VOL_SRC[<name>] (the staged _data), RR_VOL_LIST[<name>]
-# (its list), RR_VOL_PROJ[<name>]. A name docker would not accept is refused
-# here and never reaches docker; a name already taken from an earlier
-# project is restored once, from the first.
+# (its list), RR_VOL_PROJ[<name>]. A refused project is dropped from RR_PROJ
+# and counted; each path refused inside a kept one is listed and counted
+# (RR_PROJ_PATHS). A volume name docker would not accept is refused here and
+# never reaches docker; a name already taken from an earlier project is
+# restored once, from the first.
 rr_projects_stage() {
-  local p x d v i
+  local p x d v i why
+  local -a kept=()
   declare -gA RR_VOL_SRC=() RR_VOL_LIST=() RR_VOL_PROJ=() RR_VOL_MP=()
-  RR_VOL=() RR_VOL_REFUSED=0
+  RR_VOL=() RR_VOL_REFUSED=0 RR_PROJ_PATHS=0
   rm -rf -- "$STAGE/.projects" "$WORK/proj.claimed"
   mkdir -m 700 -- "$STAGE/.projects" || return 1
+  rr_accounts_host
   for p in "${RR_PROJ[@]}"; do
     x="$STAGE/.projects/$p"
     mkdir -m 700 -- "$x" || return 1
     # umask 022: the parents tar makes for members (root/, root/app/, var/
     # ...; not members themselves) are 0755, not this runner's 0700, should
-    # one be created on the target. Members keep their archived modes.
-    # --numeric-owner: volume data and bind-mounted config belong to the
-    # containers' uids, which need not be accounts here; mapping by the
-    # recorded name could hand them to whoever has that name on this host.
-    if ! (umask 022 && tar -xzf "${RR_PROJ_ARC[$p]}" -C "$x" --numeric-owner); then
+    # one be created on the target. Members keep their archived modes, and
+    # their owners by NAME, as the home phase has them (rr_projects_sort
+    # refuses a name this host lacks).
+    if ! (umask 022 && tar -xzf "${RR_PROJ_ARC[$p]}" -C "$x"); then
       echo "projects: could not extract the archive of project $p; nothing written" >&2
       return 1
     fi
-    rr_projects_members "${RR_PROJ_ARC[$p]}" > "$WORK/proj.$p.members" || return 1
+    rr_projects_members "${RR_PROJ_ARC[$p]}" "$WORK/proj.$p.members" || return 1
+    rm -f -- "$WORK/proj.$p.void"
     rr_projects_sort "$p" || return 1
+    if [[ -f "$WORK/proj.$p.void" ]]; then
+      RR_PROJ_NOTES+=("  refused: project $p: $(< "$WORK/proj.$p.void"); not restored")
+      RR_PROJ_REFUSED=$((RR_PROJ_REFUSED + 1))
+      continue
+    fi
+    kept+=("$p")
+    while IFS= read -r -d '' d && IFS= read -r -d '' why; do
+      RR_PROJ_NOTES+=("  refused: $(rr_log_name "$d") (project $p): $why; not restored")
+      RR_PROJ_PATHS=$((RR_PROJ_PATHS + 1))
+    done < "$WORK/proj.$p.refused"
     i=0
     while IFS= read -r -d '' d && IFS= read -r -d '' v; do
       if [[ ! "$v" =~ $RR_VOL_NAME_RE ]]; then
@@ -2343,6 +2475,14 @@ rr_projects_stage() {
       elif [[ -n "${RR_VOL_SRC[$v]:-}" ]]; then
         RR_PROJ_NOTES+=("  note: volume $v is also in project $p ($(rr_log_name "$d")); restored once, from project ${RR_VOL_PROJ[$v]}")
       else
+        # Volume data belongs to the containers' uids, which need not be
+        # accounts here: mapped by the recorded name it could go to whoever
+        # has that name on this host. So the volume's subtree is extracted
+        # again over the first, with the archived numbers.
+        if ! (umask 022 && tar -xzf "${RR_PROJ_ARC[$p]}" -C "$x" --numeric-owner --no-wildcards -- "$d"); then
+          echo "projects: could not extract volume $v of project $p; nothing written" >&2
+          return 1
+        fi
         RR_VOL+=("$v")
         RR_VOL_SRC[$v]="$x/$d"
         RR_VOL_LIST[$v]="$WORK/proj.$p.vol.$i"
@@ -2351,6 +2491,7 @@ rr_projects_stage() {
       i=$((i + 1))
     done < "$WORK/proj.$p.vols"
   done
+  RR_PROJ=("${kept[@]}")
 }
 
 # rr_vol_inuse <name>: 0 when a running container uses the volume, 1 when
@@ -2391,7 +2532,9 @@ rr_vol_mountpoint() {
 rr_projects_incomplete() {
   local -a why=()
   if (( RR_VOL_REFUSED > 0 )); then why+=("$RR_VOL_REFUSED volume(s)"); fi
+  if (( RR_PROJ_PLACES > 1 )); then why+=("the projects (archives in $RR_PROJ_PLACES places)"); fi
   if (( RR_PROJ_REFUSED > 0 )); then why+=("$RR_PROJ_REFUSED project(s)"); fi
+  if (( RR_PROJ_PATHS > 0 )); then why+=("$RR_PROJ_PATHS path(s) in projects"); fi
   if (( ${#RR_PRUNED[@]} > 0 )); then why+=("${#RR_PRUNED[@]} path(s) under a symlink"); fi
   if (( ${#why[@]} > 0 )); then
     RR_INCOMPLETE="$(IFS=,; printf '%s' "${why[*]}" | sed 's/,/, /g') not restored"
@@ -2620,25 +2763,111 @@ rr_phase_projects() {
 # --- services ----------------------------------------------------------------
 #
 # Brings the restored host's services up: cron, docker and fail2ban, the
-# restored units the etc phase enables, ufw (guarded), and ssh last (guarded),
-# each with `systemctl enable --now` when it is not both enabled and active.
-# A unit that is already enabled and active is left alone, so a re-run has
+# restored units the etc phase enables, ufw (guarded), and ssh last (guarded).
+# A unit that is not enabled, or not active, gets `systemctl enable --now`; one
+# that is active but whose restored configuration changed after it started
+# (rr_svc_stale) gets `systemctl restart`. A unit that is enabled, active and
+# started after its configuration last changed is left alone, so a re-run has
 # nothing to do. Then it prints, for each compose project, the compose-up
 # command for the operator's agent to propose; it never runs compose.
+#
+# This host is reachable only over SSH, so both guards fail closed: when the
+# runner cannot tell that the restored firewall admits sshd, or that the
+# restored sshd configuration will come up, it leaves that service as it is,
+# says why, and the phase is "incomplete".
 
 RR_SVC_CORE=(cron docker fail2ban)
-RR_SVC_PLAN=()      # units to enable --now, in order (ssh, if planned, last)
+RR_SVC_PLAN=()      # "<unit> <action>" for the units but ufw and ssh, in order
 RR_SVC_CHECK=()     # units that must be active for the phase to be done
 RR_SVC_UFW=0        # ufw is enabled (RR_SVC_UFW_EN) and restarted
 RR_SVC_UFW_EN=0
-RR_SVC_SSH=0        # ssh is in the plan
-RR_SVC_PORTS=""     # the ssh port(s), for the reminder
+RR_SVC_SSH=""       # ssh's action (rr_svc_state), "" when ssh is left alone
+RR_SVC_DID=()       # ssh and ufw, once the apply acted on them (the reminder)
+
+# rr_svc_conf <unit>: the unit's configuration, as ROOT-relative paths (that
+# may not exist): what the etc phase restores for it.
+rr_svc_conf() {
+  local u=$1 b="${ROOT%/}" c
+  case "$u" in
+    ssh) echo etc/ssh ;;
+    fail2ban) echo etc/fail2ban ;;
+    ufw) printf '%s\n' etc/ufw etc/default/ufw ;;
+    docker) echo etc/docker ;;
+    cron)
+      for c in "$b"/etc/cron*; do
+        if [[ -e "$c" || -L "$c" ]]; then echo "etc/${c##*/}"; fi
+      done
+      echo var/spool/cron ;;
+    *)
+      printf '%s\n' "etc/systemd/system/$u" "etc/systemd/system/$u.d"
+      if [[ "$u" == *@?*.* ]]; then
+        printf '%s\n' "etc/systemd/system/${u%%@*}@.${u##*.}" "etc/systemd/system/${u%%@*}@.${u##*.}.d"
+      fi ;;
+  esac
+}
+
+# rr_svc_stale <unit>: 0 when a file of the unit's configuration (rr_svc_conf)
+# changed (its ctime: a restore sets it, whatever mtime it gives) after the
+# unit last became active, or when that time cannot be read; 1 when none did,
+# or the unit has no configuration here.
+rr_svc_stale() {
+  local u=$1 b="${ROOT%/}" c since start newest
+  local -a paths=()
+  while IFS= read -r c; do
+    if [[ -e "$b/$c" || -L "$b/$c" ]]; then paths+=("$b/$c"); fi
+  done < <(rr_svc_conf "$u")
+  (( ${#paths[@]} > 0 )) || return 1
+  since="$(systemctl show -p ActiveEnterTimestamp --value --timestamp=us+utc "$u" 2> /dev/null)" || return 0
+  [[ -n "$since" ]] || return 0
+  start="$(date -u -d "$since" +%s.%N 2> /dev/null)" || return 0
+  newest="$(find "${paths[@]}" -printf '%C@\n' 2> /dev/null | sort -g | tail -n 1)"
+  [[ -n "$newest" ]] || return 0
+  awk -v a="$newest" -v b="$start" 'BEGIN { exit !(a + 0 > b + 0) }'
+}
 
 # rr_svc_state <unit>: "missing" (systemd does not know it: not installed),
-# "ok" (enabled and active) or "todo".
+# "ok" (enabled, active, and started after its configuration changed),
+# "enable" (not enabled or not active: enable --now), "restart" (enabled and
+# active, its configuration newer) or "enable+restart" (active but not
+# enabled, its configuration newer).
 rr_svc_state() {
+  local en=0 rs=0
   if ! systemctl cat "$1" > /dev/null 2>&1; then echo missing; return 0; fi
-  if systemctl is-enabled --quiet "$1" && systemctl is-active --quiet "$1"; then echo ok; else echo todo; fi
+  if systemctl is-active --quiet "$1"; then
+    systemctl is-enabled --quiet "$1" || en=1
+    if rr_svc_stale "$1"; then rs=1; fi
+  else
+    en=1
+  fi
+  case "$en$rs" in
+    00) echo ok ;;
+    10) echo enable ;;
+    01) echo restart ;;
+    11) echo enable+restart ;;
+  esac
+}
+
+# rr_svc_words <action>: the commands an action runs, for the preview.
+rr_svc_words() {
+  case "$1" in
+    enable) echo "systemctl enable --now" ;;
+    restart) echo "systemctl restart (its configuration changed after it started)" ;;
+    enable+restart) echo "systemctl enable --now, then restart (its configuration changed after it started)" ;;
+  esac
+}
+
+# rr_svc_do <unit> <action>: run it.
+rr_svc_do() {
+  local u=$1 a=$2
+  if [[ "$a" == enable || "$a" == enable+restart ]]; then
+    echo "services: systemctl enable --now $u"
+    if ! systemctl enable --now "$u"; then echo "services: systemctl enable --now $u FAILED" >&2; return 1; fi
+  fi
+  if [[ "$a" == restart || "$a" == enable+restart ]]; then
+    echo "services: systemctl restart $u"
+    if ! systemctl restart "$u"; then echo "services: systemctl restart $u FAILED" >&2; return 1; fi
+  fi
+  return 0
 }
 
 # rr_svc_units: the restored units the etc phase enables, recomputed from the
@@ -2673,19 +2902,50 @@ rr_svc_units() {
   return 0
 }
 
-# rr_ufw_allows <port>: 0 when the host's (restored) etc/ufw/user.rules lets
-# TCP to <port> in for everyone. The ufw-user-input rules that name the port
-# (--dport, or a --dports list or range holding it, as whole numbers so 22 is
-# not 2222; tcp or no protocol) are read in order, as ufw applies them, and
-# the first unrestricted one decides: -j ACCEPT or -j ufw-user-limit-accept
-# (ufw limit) allows, -j DROP or REJECT does not. A rule restricted to a
-# source (-s), a destination address (-d) or an interface (-i) decides
-# nothing: after a migration the operator's address, the host's address and
-# its interface names may all differ, so only an unrestricted accept counts.
+# rr_ssh_ports: the ports ufw must admit for ssh, one per line: the union of
+# those sshd listens on now (`ss -Hltnp`, the sshd lines) and those its
+# restored configuration names (`sshd -T`: the port lines, and the port of
+# each listenaddress line, which overrides Port). Status 1, with nothing
+# printed, when either set cannot be determined (a command fails, or names
+# no port): the caller then must not touch the firewall.
+rr_ssh_ports() {
+  local now conf
+  now="$(ss -Hltnp 2> /dev/null)" || return 1
+  conf="$(sshd -T 2> /dev/null)" || return 1
+  now="$(printf '%s\n' "$now" | awk '/users:\(\("sshd"/ { n = split($4, a, ":"); if (a[n] ~ /^[0-9]+$/) print a[n] }')"
+  conf="$(printf '%s\n' "$conf" | awk '
+    $1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }
+    $1 == "listenaddress" && ($2 ~ /^\[.*\]:[0-9]+$/ || $2 ~ /^[^:]*:[0-9]+$/) { n = split($2, a, ":"); print a[n] }')"
+  [[ -n "$now" && -n "$conf" ]] || return 1
+  printf '%s\n%s\n' "$now" "$conf" | sort -un
+}
+
+# rr_ufw_v6: 0 when ufw also loads IPv6 rules: unless the host's (restored)
+# etc/default/ufw says IPV6=no, as ufw's own default is yes.
+rr_ufw_v6() {
+  local f="${ROOT%/}/etc/default/ufw" v
+  [[ -f "$f" ]] || return 0
+  v="$(awk -F= '/^[[:space:]]*IPV6[[:space:]]*=/ { v = $2 } END { print v }' "$f" | tr -d "\"' \t" | tr 'A-Z' 'a-z')"
+  [[ "$v" != no ]]
+}
+
+# rr_ufw_allows <rules file> <chain prefix> <port>: 0 when the host's
+# (restored) ufw rules let TCP to <port> in for everyone: user.rules with
+# chains ufw-*, user6.rules with ufw6-*. The <prefix>-user-input rules that
+# can match the port are read in order, as ufw applies them: those naming it
+# (--dport, or a --dports list or range holding it, as whole numbers so 22
+# is not 2222) or naming no port at all; tcp, all or no protocol. Any -j DROP
+# or REJECT among them, restricted or not, blocks: a drop for one source may
+# be the operator's own address. Otherwise the first unrestricted -j ACCEPT
+# or <prefix>-user-limit-accept (ufw limit; its rate-limit rule before it,
+# -j <prefix>-user-limit, decides nothing) allows. A rule restricted to a
+# source (-s), a destination address (-d), an interface (-i) or negated (!)
+# does not count as an accept: after a migration the operator's address, the
+# host's address and its interface names may all differ.
 rr_ufw_allows() {
-  local f="${ROOT%/}/etc/ufw/user.rules"
-  [[ -f "$f" ]] || return 1
-  awk -v port="$1" '
+  local f="${ROOT%/}/etc/ufw/$1"
+  [[ -f "$f" && ! -L "$f" ]] || return 1
+  awk -v chain="$2-user-input" -v lacc="$2-user-limit-accept" -v port="$3" '
     function inlist(s, p,   n, a, i, r) {
       n = split(s, a, ",")
       for (i = 1; i <= n; i++) {
@@ -2697,33 +2957,68 @@ rr_ufw_allows() {
       }
       return 0
     }
-    $1 == "-A" && $2 == "ufw-user-input" {
-      tgt = ""; limited = 0; proto = ""; hit = 0
+    $1 == "-A" && $2 == chain {
+      tgt = ""; limited = 0; neg = 0; proto = ""; hit = -1
       for (i = 3; i <= NF; i++) {
-        if ($i == "-j") tgt = $(i + 1)
+        if ($i == "-j" || $i == "--jump") tgt = $(i + 1)
         if ($i == "-s" || $i == "--source" || $i == "--src" \
             || $i == "-d" || $i == "--destination" || $i == "--dst" \
             || $i == "-i" || $i == "--in-interface") limited = 1
+        if ($i == "!") neg = 1
         if ($i == "-p" || $i == "--protocol") proto = $(i + 1)
         if ($i == "--dport" || $i == "--dports" || $i == "--destination-port" || $i == "--destination-ports")
-          if (inlist($(i + 1), port)) hit = 1
+          hit = inlist($(i + 1), port) ? 1 : (hit == 1 ? 1 : 0)
       }
-      if (!hit || limited || (proto != "" && proto != "tcp")) next
-      if (tgt == "ACCEPT" || tgt == "ufw-user-limit-accept") { found = 1; exit }
+      # A negated match may hold the port whatever it names: it can drop,
+      # never accept.
+      if (neg) { limited = 1; if (hit == 0) hit = -1 }
+      if (hit == 0) next
+      if (proto != "" && proto != "tcp" && proto != "all") next
       if (tgt == "DROP" || tgt == "REJECT") exit
+      if (!limited && (tgt == "ACCEPT" || tgt == lacc)) { found = 1; exit }
     }
     END { exit !found }' "$f"
 }
 
-# rr_services_preview: the plan, one counted line per unit to bring up. Not
-# counted: units that are not installed (the phase is then "incomplete"), and
-# the ufw warning: ufw is restarted only if its restored rules allow every
-# port sshd listens on (`sshd -T`); otherwise it is left alone, the phase is
-# "incomplete", and the warning stays until the rules are fixed.
+# rr_ssh_gate: 0 when ssh may be (re)started on its restored configuration:
+# `sshd -t` passes, and every address it is told to listen on (`sshd -T`
+# listenaddress, but the wildcards) is one of this host's (`ip -o addr`):
+# sshd does not come up on an address the host lacks. Otherwise prints why
+# and returns 1; a failing command counts as a failure.
+rr_ssh_gate() {
+  local conf have h a
+  local -A mine=()
+  if ! sshd -t > /dev/null 2>&1; then echo "sshd -t FAILED on the restored configuration"; return 1; fi
+  if ! conf="$(sshd -T 2> /dev/null)"; then echo "could not read its configuration (sshd -T)"; return 1; fi
+  if ! have="$(ip -o addr show 2> /dev/null)"; then echo "could not list this host's addresses (ip -o addr)"; return 1; fi
+  while read -r a; do
+    a="${a%%/*}"
+    [[ -n "$a" ]] && mine[${a,,}]=1
+  done < <(printf '%s\n' "$have" | awk '{ for (i = 1; i < NF; i++) if ($i == "inet" || $i == "inet6") print $(i + 1) }')
+  while read -r h; do
+    [[ -n "$h" ]] || continue
+    if [[ "$h" =~ ^\[(.*)\]:[0-9]+$ ]]; then h=${BASH_REMATCH[1]}
+    elif [[ "$h" =~ ^([^:]*):[0-9]+$ ]]; then h=${BASH_REMATCH[1]}
+    fi
+    h="${h%%%*}"
+    if [[ -z "$h" || "$h" == "::" || "$h" =~ ^0(\.0){3}$ ]]; then continue; fi
+    if [[ -z "${mine[${h,,}]:-}" ]]; then
+      echo "ListenAddress $h is not an address of this host"
+      return 1
+    fi
+  done < <(printf '%s\n' "$conf" | awk '$1 == "listenaddress" { print $2 }')
+  return 0
+}
+
+# rr_services_preview: the plan, one counted line per unit to act on. Not
+# counted: units that are not installed, ufw when its restored rules do not
+# admit every ssh port (rr_ssh_ports, rr_ufw_allows; IPv6 too unless
+# IPV6=no), and ssh when rr_ssh_gate refuses. Each is left alone, with a
+# warning, and the phase is "incomplete" until it is fixed.
 rr_services_preview() {
-  local u st n=0 missing=0 p ufwbad=0
-  local -a extra=() ports=() bad=()
-  RR_SVC_PLAN=() RR_SVC_CHECK=() RR_SVC_UFW=0 RR_SVC_UFW_EN=0 RR_SVC_SSH=0 RR_SVC_PORTS=""
+  local u st n=0 missing=0 p ufwbad=0 sshbad=0 why6 out
+  local -a extra=() ports=() bad=() bad6=() why=()
+  RR_SVC_PLAN=() RR_SVC_CHECK=() RR_SVC_UFW=0 RR_SVC_UFW_EN=0 RR_SVC_SSH="" RR_SVC_DID=()
   rr_svc_units > "$WORK/svc.units" || return 1
   mapfile -t extra < "$WORK/svc.units"
 
@@ -2735,27 +3030,30 @@ rr_services_preview() {
       continue
     fi
     if [[ "$u" == ufw ]]; then
-      mapfile -t ports < <(sshd -T 2> /dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }')
-      if [[ ${#ports[@]} -eq 0 ]]; then
-        echo "  warn: could not read the ssh port (sshd -T); ufw not restarted"
+      if ! out="$(rr_ssh_ports)"; then
+        echo "  warn: could not tell which ports sshd uses (listening now: ss -Hltnp; configured:"
+        echo "        sshd -T); ufw not restarted, as its rules may not admit them"
         ufwbad=1
         continue
       fi
-      bad=()
+      mapfile -t ports <<< "$out"
+      bad=() bad6=()
       for p in "${ports[@]}"; do
-        if ! rr_ufw_allows "$p"; then bad+=("$p"); fi
+        if ! rr_ufw_allows user.rules ufw "$p"; then bad+=("$p"); fi
+        if rr_ufw_v6 && ! rr_ufw_allows user6.rules ufw6 "$p"; then bad6+=("$p"); fi
       done
-      if [[ ${#bad[@]} -gt 0 ]]; then
-        echo "  warn: ufw rules do not allow ssh port ${bad[*]}"
-        echo "        ufw not restarted. Allow the port in /etc/ufw/user.rules (tcp, from"
-        echo "        anywhere) and run services again; until then, a reload or reboot that"
-        echo "        loads these rules would shut SSH out."
+      if [[ ${#bad[@]} -gt 0 || ${#bad6[@]} -gt 0 ]]; then
+        if [[ ${#bad[@]} -gt 0 ]]; then echo "  warn: ufw rules do not allow ssh port ${bad[*]}"; fi
+        if [[ ${#bad6[@]} -gt 0 ]]; then echo "  warn: ufw IPv6 rules do not allow ssh port ${bad6[*]}"; fi
+        echo "        ufw not restarted. Allow each port in /etc/ufw/user.rules (and"
+        echo "        user6.rules, with IPV6=yes): tcp, from anywhere, and no drop or reject"
+        echo "        for it before that. Then run services again; until then, a reload or"
+        echo "        reboot that loads these rules could shut SSH out."
         ufwbad=1
         continue
       fi
-      RR_SVC_PORTS="${ports[*]}"
       RR_SVC_CHECK+=(ufw)
-      if [[ "$st" == todo ]]; then
+      if [[ "$st" != ok ]]; then
         RR_SVC_UFW=1
         p="systemctl restart"
         if ! systemctl is-enabled --quiet ufw; then RR_SVC_UFW_EN=1 p="systemctl enable, then restart"; fi
@@ -2764,42 +3062,37 @@ rr_services_preview() {
       fi
       continue
     fi
+    if [[ "$u" == ssh && "$st" != ok ]]; then
+      if ! out="$(rr_ssh_gate)"; then
+        echo "  warn: ssh left as it is: $out"
+        echo "        Fix the configuration and run services again."
+        sshbad=1
+        continue
+      fi
+      RR_SVC_SSH=$st
+    fi
     RR_SVC_CHECK+=("$u")
-    if [[ "$st" == todo ]]; then
-      echo "  service $u: systemctl enable --now"
-      RR_SVC_PLAN+=("$u")
-      if [[ "$u" == ssh ]]; then RR_SVC_SSH=1; fi
+    if [[ "$st" != ok ]]; then
+      echo "  service $u: $(rr_svc_words "$st")"
+      if [[ "$u" != ssh ]]; then RR_SVC_PLAN+=("$u $st"); fi
       n=$((n + 1))
     fi
   done
   PREVIEW_COUNT=$n
-  local -a why=()
-  if (( missing > 0 )); then why+=("$missing unit(s) not installed"); fi
+  if (( sshbad > 0 )); then why+=("ssh not restarted"); fi
   if (( ufwbad > 0 )); then why+=("ufw not restarted"); fi
+  if (( missing > 0 )); then why+=("$missing unit(s) not installed"); fi
   if (( ${#why[@]} > 0 )); then RR_INCOMPLETE="$(IFS=,; printf '%s' "${why[*]}" | sed 's/,/, /g')"; fi
   return 0
 }
 
-# rr_services_precheck: ssh is started only on a configuration sshd accepts.
-rr_services_precheck() {
-  if (( RR_SVC_SSH == 1 )) && ! sshd -t > /dev/null 2>&1; then
-    echo "services: sshd -t FAILED: ssh is not started on this configuration; fix it and run services again" >&2
-    return 1
-  fi
-  return 0
-}
-
-# rr_services_apply: the plan, in order: the units, then ufw, then ssh (whose
-# configuration is checked once more right before).
-rr_services_apply() {
-  local u
+# rr_services_steps: the plan, in order: the units, then ufw, then ssh, whose
+# guard is checked once more right before (a refusal then leaves ssh alone,
+# and the phase incomplete).
+rr_services_steps() {
+  local u out
   for u in "${RR_SVC_PLAN[@]}"; do
-    [[ "$u" != ssh ]] || continue
-    echo "services: systemctl enable --now $u"
-    if ! systemctl enable --now "$u"; then
-      echo "services: systemctl enable --now $u FAILED" >&2
-      return 1
-    fi
+    rr_svc_do "${u% *}" "${u##* }" || return 1
   done
   if (( RR_SVC_UFW == 1 )); then
     if (( RR_SVC_UFW_EN == 1 )); then
@@ -2807,14 +3100,32 @@ rr_services_apply() {
       if ! systemctl enable ufw; then echo "services: systemctl enable ufw FAILED" >&2; return 1; fi
     fi
     echo "services: systemctl restart ufw"
+    RR_SVC_DID+=(ufw)
     if ! systemctl restart ufw; then echo "services: systemctl restart ufw FAILED" >&2; return 1; fi
   fi
-  if (( RR_SVC_SSH == 1 )); then
-    rr_services_precheck || return 1
-    echo "services: systemctl enable --now ssh"
-    if ! systemctl enable --now ssh; then echo "services: systemctl enable --now ssh FAILED" >&2; return 1; fi
+  if [[ -n "$RR_SVC_SSH" ]]; then
+    if ! out="$(rr_ssh_gate)"; then
+      echo "  warn: ssh left as it is: $out"
+      RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ssh not restarted"
+      return 0
+    fi
+    RR_SVC_DID+=(ssh)
+    rr_svc_do ssh "$RR_SVC_SSH" || return 1
   fi
   return 0
+}
+
+# rr_services_apply: the steps, then the second-session reminder whenever
+# ssh or ufw was acted on, whether or not what follows succeeds.
+rr_services_apply() {
+  local rc=0 what
+  rr_services_steps || rc=1
+  if (( ${#RR_SVC_DID[@]} > 0 )); then
+    what="$(printf '%s and ' "${RR_SVC_DID[@]}")"
+    echo "services: ${what% and } restarted on the restored configuration. Before closing this"
+    echo "     session, open a second session and log in with it."
+  fi
+  return $rc
 }
 
 # rr_services_check: done when every installed unit of the plan is active.
@@ -2827,17 +3138,6 @@ rr_services_check() {
     fi
   done
   return $ok
-}
-
-# rr_services_after: the second-session reminder, when ssh or the firewall
-# changed under the operator's feet.
-rr_services_after() {
-  local what=""
-  if (( RR_SVC_SSH == 1 )); then what=ssh; fi
-  if (( RR_SVC_UFW == 1 )); then what="${what:+$what and }ufw"; fi
-  [[ -n "$what" ]] || return 0
-  echo "services: $what came up on the restored configuration. Before closing this"
-  echo "     session, open a second session and log in with it."
 }
 
 # rr_services_rolledback: services has no files to put back; what it started

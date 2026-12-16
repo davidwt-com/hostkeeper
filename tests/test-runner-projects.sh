@@ -236,10 +236,82 @@ ARC="$(fx_archive "$E/a")"
 STUB_SYSTEMCTL_NOUNIT=docker rr "yes\n" "$ARC" projects
 t_eq "$RC" "0" "config-only project: exit 0 without docker"
 t_file "$R/root/app/docker-compose.yml" "config-only project: compose file restored"
+t_grep 'projects: done' "$OUT" "config-only project: done (its root/ member is a parent of the project, not a refusal)"
+t_eq "$(fr_stat '%a' "$R/root")" "700" "config-only project: the existing /root keeps its mode (the archive's root/ is not restored over it)"
+
+# --- the projects' location is found in the archive, not assumed ------------------------
+
+new_env altroot
+ARC="$(fx_archive "$E/a" --projects-root srv/hkb --project-volume p_data)"
+rr "yes\n" "$ARC" projects
+t_eq "$RC" "0" "another backup root: exit 0"
+t_file "$R/root/app/docker-compose.yml" "another backup root: the project is found and restored"
+t_file "$R/$MP/data.txt" "another backup root: its volume too"
+t_grep 'projects: done' "$OUT" "another backup root: done"
+t_nofile "$R/srv" "another backup root: the nested archive itself is not restored"
+
+new_env tworoots
+ARC="$(fx_archive "$E/a" --projects-root srv/hkb --projects-root var/backups/hostkeeper --project-volume p_data)"
+before="$(tree_state "$R")"
+rr "yes\n" "$ARC" projects
+t_eq "$RC" "0" "two backup roots: exit 0"
+t_grep 'refused: project archives in 2 places' "$OUT" "two backup roots: refused"
+t_grep '^    /srv/hkb/$' "$OUT" "two backup roots: the first listed"
+t_grep '^    /var/backups/hostkeeper/$' "$OUT" "two backup roots: the second listed"
+t_grep 'projects: incomplete' "$OUT" "two backup roots: incomplete"
+t_eq "$(tree_state "$R")" "$before" "two backup roots: nothing restored"
+t_nogrep '^docker ' "$CALLS" "two backup roots: docker never called"
+
+# --- a project's files are confined to its project directory ----------------------------
+
+new_env confine
+ARC="$(fx_archive "$E/a" --project-file root/other/evil.txt --project-file root/app/.ssh/config \
+         --project-file root/app/keep.txt)"
+rr "yes\n" "$ARC" projects
+t_eq "$RC" "0" "confined: exit 0"
+t_grep 'refused: root/other/evil\.txt \(project app\): outside the project directory /root/app' "$OUT" \
+  "confined: a member outside the project directory is refused"
+t_nofile "$R/root/other" "confined: nothing written outside the project directory"
+t_grep 'refused: root/app/\.ssh/config \(project app\): ' "$OUT" "confined: a file under .ssh in the project is refused"
+t_nofile "$R/root/app/.ssh" "confined: nothing written under .ssh"
+t_file "$R/root/app/keep.txt" "confined: the rest of the project is restored"
+t_grep 'projects: incomplete: 2 path\(s\) in projects' "$OUT" "confined: incomplete, the refusals counted"
+
+new_env etcproj
+ARC="$(fx_archive "$E/a" --project-dir etc/app)"
+rr "yes\n" "$ARC" projects
+t_grep 'refused: etc/app/docker-compose\.yml \(project app\): under /etc' "$OUT" "project under /etc: refused"
+t_nofile "$R/etc/app" "project under /etc: nothing written there"
+t_grep 'projects: incomplete' "$OUT" "project under /etc: incomplete"
+
+new_env nocompose
+ARC="$(fx_archive "$E/a" --no-compose --project-volume p_data)"
+before="$(tree_state "$R")"
+rr "yes\n" "$ARC" projects
+t_eq "$RC" "0" "no compose file: exit 0"
+t_grep 'refused: project app: no compose file in its archive; not restored' "$OUT" "no compose file: the project is refused"
+t_eq "$(tree_state "$R")" "$before" "no compose file: nothing restored, not even its volume"
+t_nogrep '^docker volume' "$CALLS" "no compose file: no volume made"
+t_grep 'projects: incomplete: 1 project\(s\)' "$OUT" "no compose file: incomplete"
+
+# --- owners: project files by name (as the home phase), volume data by number -----------
+
+new_env owners --accounts
+ARC="$(fx_archive "$E/a" --project-volume p_data --project-owned-file root/app/byname.txt root:4242 \
+         --project-owned-file root/app/ghost.txt ghostowner:4321)"
+rr "yes\n" "$ARC" projects
+t_eq "$(fr_stat '%u:%g' "$R/root/app/byname.txt")" "0:0" \
+  "owners: a project file gets its header's owner NAME (root), not its number (4242)"
+t_eq "$(fr_stat '%u:%g' "$R/$MP/db.dat")" "999:999" "owners: volume data keeps its numbers"
+t_grep 'refused: root/app/ghost\.txt \(project app\): its owner \(ghostowner\) is not on this host' "$OUT" \
+  "owners: a member whose owner name this host lacks is refused"
+t_nofile "$R/root/app/ghost.txt" "owners: and not written"
+t_grep 'projects: incomplete: 1 path\(s\) in projects' "$OUT" "owners: incomplete"
 
 # ============================== services ======================================
 
-# rules <ports...>: the host's restored ufw rules, allowing each port.
+# rules <ports...>: the host's restored ufw rules, allowing each port, for
+# IPv4 (user.rules) and IPv6 (user6.rules, whose chains ufw names ufw6-*).
 rules() {
   local p
   mkdir -p "$R/etc/ufw"
@@ -251,6 +323,7 @@ rules() {
     done
     echo "COMMIT"
   } > "$R/etc/ufw/user.rules"
+  sed 's/ufw-user-/ufw6-user-/g' "$R/etc/ufw/user.rules" > "$R/etc/ufw/user6.rules"
 }
 
 # --- rules allow the ssh port: ufw restarted; compose-up printed, never run ----------
@@ -258,7 +331,7 @@ rules() {
 new_env svc-allow
 rules 2222
 ARC="$(fx_archive "$E/a")"
-STUB_SSHD_PORT=2222 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
 t_eq "$RC" "0" "services, port allowed: exit 0"
 t_grep '^systemctl restart ufw$' "$CALLS" "services, port allowed: systemctl restart ufw"
 t_grep '^systemctl enable ufw$' "$CALLS" "services, port allowed: ufw enabled"
@@ -268,7 +341,7 @@ t_grep '^next: sudo <REMOTE_MAINT_PATH> compose-up app confirm$' "$OUT" \
 t_nogrep 'compose' "$CALLS" "services: compose is never run"
 t_grep 'services: done' "$OUT" "services, port allowed: done"
 
-STUB_SSHD_PORT=2222 rr "yes\n" "$ARC" services
+STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 rr "yes\n" "$ARC" services
 t_grep 'services: already done' "$OUT" "services re-run: already done"
 t_nogrep '^systemctl (restart|enable|start)' "$CALLS" "services re-run: nothing restarted"
 t_grep '^next: sudo <REMOTE_MAINT_PATH> compose-up app confirm$' "$OUT" "services re-run: compose-up still printed"
@@ -292,20 +365,25 @@ STUB_SSHD_PORT=22 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
 t_grep 'warn: ufw rules do not allow ssh port 22$' "$OUT" "services: a rule for 2222 does not allow 22"
 t_nogrep '^systemctl restart ufw' "$CALLS" "services: ufw not restarted for port 22"
 
-# raw_rules <line>...: user.rules holding exactly these rule lines.
+# raw_rules <line>...: user.rules holding exactly these rule lines, and
+# user6.rules the same with ufw's IPv6 chain names.
 raw_rules() {
   mkdir -p "$R/etc/ufw"
   { echo "*filter"; printf '%s\n' "$@"; echo "COMMIT"; } > "$R/etc/ufw/user.rules"
+  sed 's/ufw-user-/ufw6-user-/g' "$R/etc/ufw/user.rules" > "$R/etc/ufw/user6.rules"
 }
 # An address built at run time, so no address literal sits in this file.
 ADDR="$(printf '%d.%d.%d.%d' 198 51 100 7)"
 # Rules that accept the port only on some path (to one address, on one
-# interface, from one source), or after a rule that drops it for everyone,
-# do not count: the restart must fail closed.
+# interface, from one source), or after any rule that drops or rejects it
+# (for everyone or only for some), do not count: the restart must fail closed.
 for case in "to-addr|-A ufw-user-input -p tcp -d $ADDR --dport 22 -j ACCEPT" \
             "in-iface|-A ufw-user-input -i eth0 -p tcp --dport 22 -j ACCEPT" \
             "from-src|-A ufw-user-input -p tcp -s $ADDR --dport 22 -j ACCEPT" \
-            "drop-first|-A ufw-user-input -p tcp --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
+            "drop-first|-A ufw-user-input -p tcp --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
+            "source-drop|-A ufw-user-input -p tcp -s $ADDR --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
+            "iface-reject|-A ufw-user-input -i eth0 -p tcp --dport 22 -j REJECT|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
+            "all-ports-drop|-A ufw-user-input -s $ADDR -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
   label="${case%%|*}"
   IFS='|' read -r -a lines <<< "${case#*|}"
   new_env "svc-$label"
@@ -314,12 +392,15 @@ for case in "to-addr|-A ufw-user-input -p tcp -d $ADDR --dport 22 -j ACCEPT" \
   STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
   t_grep 'warn: ufw rules do not allow ssh port 22$' "$OUT" "services, $label rule: warning"
   t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, $label rule: ufw left alone"
+  t_grep 'services: incomplete' "$OUT" "services, $label rule: incomplete"
 done
-# A dports list or range holding the port, and a limit rule, do count.
+# A dports list or range holding the port, ufw's limit rule (its rate-limit
+# reject first, then the accept), and a drop for another protocol, do count.
 for case in "dports|-A ufw-user-input -p tcp -m multiport --dports 80,22,443 -j ACCEPT" \
             "range|-A ufw-user-input -p tcp -m multiport --dports 20:30 -j ACCEPT" \
-            "limit|-A ufw-user-input -p tcp --dport 22 -j ufw-user-limit-accept" \
-            "source-drop|-A ufw-user-input -p tcp -s $ADDR --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
+            "limit|-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --set|-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --update --seconds 30 --hitcount 6 -j ufw-user-limit|-A ufw-user-input -p tcp --dport 22 -j ufw-user-limit-accept" \
+            "udp-drop|-A ufw-user-input -p udp --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
+            "other-port-drop|-A ufw-user-input -p tcp --dport 2222 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
   label="${case%%|*}"
   IFS='|' read -r -a lines <<< "${case#*|}"
   new_env "svc-$label"
@@ -329,15 +410,132 @@ for case in "dports|-A ufw-user-input -p tcp -m multiport --dports 80,22,443 -j 
   t_grep '^systemctl restart ufw$' "$CALLS" "services, $label rule: ufw restarted"
 done
 
+# --- IPv6: with IPV6=yes (ufw's default) user6.rules must admit the port too ----------
+
+for case in "v6-none|yes|-A ufw6-user-input -p tcp --dport 80 -j ACCEPT" \
+            "v6-drop|yes|-A ufw6-user-input -p tcp -s ::1 --dport 22 -j DROP|-A ufw6-user-input -p tcp --dport 22 -j ACCEPT" \
+            "v6-missing|yes|" \
+            "v6-nodefault||"; do
+  IFS='|' read -r label v6 rest <<< "$case"
+  new_env "svc-$label"
+  rules 22
+  IFS='|' read -r -a lines <<< "$rest"
+  if [[ -n "$rest" ]]; then
+    { echo "*filter"; printf '%s\n' "${lines[@]}"; echo "COMMIT"; } > "$R/etc/ufw/user6.rules"
+  else
+    rm -f "$R/etc/ufw/user6.rules"
+  fi
+  mkdir -p "$R/etc/default"
+  if [[ -n "$v6" ]]; then printf 'IPV6=%s\n' "$v6" > "$R/etc/default/ufw"; fi
+  ARC="$(fx_archive "$E/a")"
+  STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+  t_grep 'warn: ufw IPv6 rules do not allow ssh port 22$' "$OUT" "services, $label: IPv6 warning"
+  t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, $label: ufw left alone"
+  t_grep 'services: incomplete' "$OUT" "services, $label: incomplete"
+done
+new_env svc-v6-off
+rules 22
+rm -f "$R/etc/ufw/user6.rules"
+mkdir -p "$R/etc/default"
+printf 'IPV6=no\n' > "$R/etc/default/ufw"
+ARC="$(fx_archive "$E/a")"
+STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+t_grep '^systemctl restart ufw$' "$CALLS" "services, IPV6=no: user6.rules not needed, ufw restarted"
+
+# --- the ports ufw must admit: those sshd listens on now AND the configured ones -------
+
+new_env svc-listen
+rules 2222
+ARC="$(fx_archive "$E/a")"
+STUB_SS_PORTS=22 STUB_SSHD_PORT=2222 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+t_grep 'warn: ufw rules do not allow ssh port 22$' "$OUT" "services, listening on 22, configured 2222, rules 2222: warning"
+t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, listening on 22, configured 2222, rules 2222: ufw left alone"
+t_grep 'services: incomplete' "$OUT" "services, listening on 22, configured 2222, rules 2222: incomplete"
+
+new_env svc-listen-both
+rules 22 2222
+ARC="$(fx_archive "$E/a")"
+STUB_SS_PORTS=22 STUB_SSHD_PORT=2222 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+t_grep '^systemctl restart ufw$' "$CALLS" "services, rules admit both 22 and 2222: ufw restarted"
+t_nogrep 'warn: ufw' "$OUT" "services, rules admit both: no warning"
+
+# A ListenAddress with a port overrides Port: that port must be admitted too.
+new_env svc-laddr
+rules 22
+ARC="$(fx_archive "$E/a")"
+STUB_SSHD_LISTEN="[::]:2200" STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+t_grep 'warn: ufw rules do not allow ssh port 2200$' "$OUT" "services, ListenAddress port 2200 not admitted: warning"
+t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, ListenAddress port not admitted: ufw left alone"
+
+# When either set cannot be determined, ufw is not restarted.
+for knob in STUB_SS_FAIL=1 STUB_SS_PORTS=none STUB_SSHD_TFAIL=1; do
+  new_env "svc-unknown-${knob%%=*}"
+  rules 22
+  ARC="$(fx_archive "$E/a")"
+  export "${knob?}"
+  STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+  unset "${knob%%=*}"
+  t_grep 'warn: could not tell which ports sshd' "$OUT" "services, $knob: warning"
+  t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, $knob: ufw left alone"
+  t_grep 'services: incomplete' "$OUT" "services, $knob: incomplete"
+done
+
+# --- a unit is restarted when its restored configuration changed after it started -------
+
+new_env svc-stale
+rules 22
+mkdir -p "$R/etc/fail2ban"
+echo "[sshd]" > "$R/etc/fail2ban/jail.local"
+ARC="$(fx_archive "$E/a")"
+# 946684800 is 2000-01-01: fail2ban started before the file was written.
+STUB_SYSTEMCTL_SINCE="fail2ban=946684800" rr "yes\n" "$ARC" services
+t_grep 'service fail2ban: systemctl restart' "$OUT" "stale unit: the preview says restart"
+t_grep '^systemctl restart fail2ban$' "$CALLS" "stale unit: restarted"
+t_nogrep '^systemctl (restart|enable)[a-z -]* cron' "$CALLS" "stale unit: a unit whose config is older is left alone"
+# The stub's default start time is after every file: the config is older.
+rr "yes\n" "$ARC" services
+t_grep 'services: already done' "$OUT" "unit started after its config changed: already done"
+t_nogrep '^systemctl restart' "$CALLS" "unit started after its config changed: nothing restarted"
+
+# --- the reminder prints whenever ssh or ufw was restarted, even if the check fails ------
+
+new_env svc-remind
+rules 22
+ARC="$(fx_archive "$E/a")"
+STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_INACTIVE=fail2ban rr "yes\n" "$ARC" services
+t_eq "$RC" "2" "reminder: the check fails (fail2ban stays down)"
+t_grep '^systemctl restart ufw$' "$CALLS" "reminder: ufw was restarted"
+t_grep 'second session' "$OUT" "reminder: printed even though the check failed"
+
 # --- ssh: sshd -t must pass before it is started; second-session reminder -------------
 
 new_env svc-ssh-bad
 rules 22
 ARC="$(fx_archive "$E/a")"
 STUB_SYSTEMCTL_DISABLED=ssh STUB_SSHD_POST_RC=1 rr "yes\n" "$ARC" services
-t_eq "$RC" "2" "services, sshd -t fails: exit 2"
-t_grep 'sshd -t' "$OUT" "services, sshd -t fails: says why"
-t_nogrep '^systemctl (enable|restart|start)' "$CALLS" "services, sshd -t fails: nothing enabled or started"
+t_eq "$RC" "0" "services, sshd -t fails: exit 0 (ssh skipped, the rest applied)"
+t_grep 'warn: ssh left as it is: sshd -t FAILED' "$OUT" "services, sshd -t fails: says why"
+t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "services, sshd -t fails: ssh not enabled, started or restarted"
+t_grep 'services: incomplete: ssh not restarted' "$OUT" "services, sshd -t fails: incomplete"
+
+# A ListenAddress this host does not have: sshd would not bind it.
+new_env svc-ssh-addr
+rules 22
+mkdir -p "$R/etc/ssh"
+echo "Port 22" > "$R/etc/ssh/sshd_config"
+ARC="$(fx_archive "$E/a")"
+STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_SSHD_LISTEN="$ADDR:22 [::]:22" rr "yes\n" "$ARC" services
+t_eq "$RC" "0" "services, non-local ListenAddress: exit 0"
+t_grep 'warn: ssh left as it is: ListenAddress .* is not an address of this host' "$OUT" "services, non-local ListenAddress: warning"
+t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "services, non-local ListenAddress: ssh not restarted"
+t_grep 'services: incomplete: ssh not restarted' "$OUT" "services, non-local ListenAddress: incomplete"
+STUB_IP_ADDRS="$ADDR" STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_SSHD_LISTEN="$ADDR:22 [::]:22" rr "yes\n" "$ARC" services
+t_grep '^systemctl restart ssh$' "$CALLS" "services, ListenAddress local and config newer than sshd: ssh restarted"
+t_grep 'second session' "$OUT" "services, ssh restarted: second-session reminder"
+t_eq "$(grep -m1 -E '^(systemctl restart ssh|ip )' "$CALLS" | cut -d' ' -f1)" "ip" \
+  "services, ssh restarted: the address check runs before the restart"
+STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_IP_FAIL=1 rr "yes\n" "$ARC" services
+t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "services, ip fails: ssh not restarted"
 
 new_env svc-ssh
 rules 22

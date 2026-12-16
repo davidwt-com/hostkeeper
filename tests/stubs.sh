@@ -13,6 +13,10 @@
 #   STUB_SSHD_PRE_RC      exit code of `sshd -t -f <file>` (staged check), default 0
 #   STUB_SSHD_POST_RC     exit code of `sshd -t` (post-write check), default 0
 #   STUB_SSHD_PORT        port printed by `sshd -T` as "port N", default 22
+#   STUB_SSHD_LISTEN      whitespace-separated "host:port" values `sshd -T`
+#                         also prints as "listenaddress <value>" lines
+#                         (default: none)
+#   STUB_SSHD_TFAIL       when set, `sshd -T` prints nothing and exits 255
 #   STUB_SUDOCHK_PRE_RC   exit code of `visudo -cf <file>` (staged check), default 0
 #   STUB_SUDOCHK_POST_RC  exit code of `visudo -c` (post-write check), default 0
 #   STUB_OWNED            file of package-owned absolute paths, one per line,
@@ -54,6 +58,16 @@
 #   STUB_SYSTEMCTL_DISABLED  whitespace-separated units that `systemctl
 #                         is-enabled [--quiet] <unit>` reports as disabled
 #                         (exit 1); every other unit is enabled
+#   STUB_SYSTEMCTL_SINCE  whitespace-separated "unit=EPOCH" pairs: the start
+#                         time `systemctl show -p ActiveEnterTimestamp --value`
+#                         reports (as systemd's us+utc format). Every other
+#                         unit started at 2100-01-01, after anything a test
+#                         writes. "unit=" (empty) reports no time
+#   STUB_SS_PORTS         ports `ss -Hltnp` shows sshd listening on (all
+#                         addresses), default "22"; "none" shows no listener;
+#                         STUB_SS_FAIL set makes ss exit 1
+#   STUB_IP_ADDRS         whitespace-separated addresses `ip -o addr` lists
+#                         (besides loopback); STUB_IP_FAIL set makes ip exit 1
 #
 # Docker volumes live where the stub keeps them, under $ROOT: a volume exists
 # when $ROOT/var/lib/docker/volumes/<name>/_data does. `docker volume create`
@@ -131,7 +145,11 @@ acct_members() {
 case "$name" in
   sshd)
     case "$*" in
-      *-T*) echo "port ${STUB_SSHD_PORT:-22}"; exit 0 ;;
+      *-T*)
+        if [[ -n "${STUB_SSHD_TFAIL:-}" ]]; then exit 255; fi
+        echo "port ${STUB_SSHD_PORT:-22}"
+        for a in ${STUB_SSHD_LISTEN:-}; do echo "listenaddress $a"; done
+        exit 0 ;;
       *-t*-f*|*-f*-t*) exit "${STUB_SSHD_PRE_RC:-0}" ;;
       *-t*) exit "${STUB_SSHD_POST_RC:-0}" ;;
     esac
@@ -350,6 +368,14 @@ case "$name" in
       done
       exit 0
     fi
+    if [[ "${1:-}" == "show" ]]; then
+      e=4102444800
+      for u in ${STUB_SYSTEMCTL_SINCE:-}; do
+        if [[ "${u%%=*}" == "${*: -1}" ]]; then e="${u#*=}"; fi
+      done
+      if [[ -n "$e" ]]; then date -u -d "@$e" '+%a %Y-%m-%d %H:%M:%S.000000 UTC'; else echo; fi
+      exit 0
+    fi
     if [[ "${1:-}" == "is-enabled" ]]; then
       for u in ${STUB_SYSTEMCTL_DISABLED:-}; do
         if [[ "$u" == "${*: -1}" ]]; then exit 1; fi
@@ -363,6 +389,23 @@ case "$name" in
     fi
     exit 0
     ;;
+  ss)
+    if [[ -n "${STUB_SS_FAIL:-}" ]]; then exit 1; fi
+    for p in ${STUB_SS_PORTS:-22}; do
+      [[ "$p" == none ]] && continue
+      echo "LISTEN 0      128             [::]:$p             [::]:*    users:((\"sshd\",pid=100,fd=3))"
+    done
+    echo "LISTEN 0      4096           [::1]:53             [::]:*    users:((\"systemd-resolve\",pid=90,fd=14))"
+    exit 0
+    ;;
+  ip)
+    if [[ -n "${STUB_IP_FAIL:-}" ]]; then exit 1; fi
+    echo "1: lo    inet6 ::1/128 scope host noprefixroute"
+    for a in ${STUB_IP_ADDRS:-}; do
+      if [[ "$a" == *:* ]]; then echo "2: eth0    inet6 $a/64 scope global"; else echo "2: eth0    inet $a/24 brd + scope global eth0"; fi
+    done
+    exit 0
+    ;;
 esac
 # ufw and anything else: record the call, succeed.
 exit 0
@@ -373,7 +416,7 @@ STUB
   # ssh-keygen is stubbed only so that a call to it would show in calls.log:
   # the runner must print `ssh-keygen -R <host>` as an instruction, never run it.
   for n in apt-get apt-cache dpkg dpkg-query useradd usermod chpasswd systemctl sshd visudo docker ufw ssh-keygen \
-           groupadd userdel groupdel gpasswd; do
+           groupadd userdel groupdel gpasswd ss ip; do
     ln -sf .hk-stub "$bin/$n"
   done
 }
