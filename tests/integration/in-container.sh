@@ -330,9 +330,9 @@ case_sudoers_bad() {
   ARC="$(fx_archive "$T_TMP/a" --etc --overlay "$ov")"
   before="$(manifest /etc)"
   rr "yes\n" "$ARC" etc
-  t_rc 2 "sudoers-bad: exit 2"
+  t_rc 1 "sudoers-bad: exit 1 (refused, nothing written)"
   t_grep '^etc: staged etc/sudoers\.d/91-broken fails visudo -cf$' "$OUT" "sudoers-bad: the real check refuses the staged file"
-  t_grep 'failed their check; nothing written' "$OUT" "sudoers-bad: nothing written"
+  t_grep 'failed their check; refused, nothing written' "$OUT" "sudoers-bad: nothing written"
   t_nofile /etc/sudoers.d/91-broken "sudoers-bad: the drop-in is not in /etc"
   t_eq "$(manifest /etc)" "$before" "sudoers-bad: /etc identical (paths, modes, owners, checksums)"
   leak_check

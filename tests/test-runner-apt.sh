@@ -246,6 +246,8 @@ t_eq "$RC" "2" "removal needed: exit 2"
 t_nogrep 'Removing host-mta' "$OUT" "removal needed: nothing removed"
 t_grep 'never removes a package' "$OUT" "removal needed: says why"
 t_grep 'rolled back' "$OUT" "removal needed: rolled back"
+t_nogrep 'the target is as it was' "$OUT" "removal needed: does not claim the target is as it was"
+t_grep 'apt: .*packages this run installed stay installed' "$OUT" "removal needed: says what stays"
 t_eq "$(tree_state "$R")" "$before" "removal needed: target identical to before"
 
 # --- the preview lists what the apply would also upgrade or pull in -------------------
@@ -315,7 +317,7 @@ new_env polfail
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --apt)"
 STUB_APT_POLICY_RC=100 rr "yes\n" "$ARC" apt
-t_eq "$RC" "2" "policy fails: exit 2"
+t_eq "$RC" "1" "policy fails: exit 1 (refused, nothing written)"
 t_grep 'warn: apt-cache policy FAILED' "$OUT" "policy fails: the preview names apt-cache policy"
 t_nogrep 'apt-get -s FAILED' "$OUT" "policy fails: not blamed on apt-get -s"
 t_grep '^    E: stub policy failure$' "$OUT" "policy fails: apt's error line shown"
@@ -326,7 +328,7 @@ new_env simfail
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --apt)"
 STUB_APT_SIM_RC=100 rr "yes\n" "$ARC" apt
-t_eq "$RC" "2" "simulation fails: exit 2"
+t_eq "$RC" "1" "simulation fails: exit 1 (refused, nothing written)"
 t_grep 'warn: apt-get -s FAILED' "$OUT" "simulation fails: the preview says so"
 t_grep '^    E: stub simulation failure$' "$OUT" "simulation fails: apt's error line shown"
 t_grep 'nothing written' "$OUT" "simulation fails: nothing written"
@@ -339,7 +341,7 @@ new_env simremove
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --apt)"
 STUB_APT_NEEDS_REMOVE=host-mta rr "yes\n" "$ARC" apt
-t_eq "$RC" "2" "simulated removal: exit 2"
+t_eq "$RC" "1" "simulated removal: exit 1 (refused, nothing written)"
 t_grep 'Packages need to be removed but remove is disabled' "$OUT" "simulated removal: apt's reason shown"
 t_nogrep 'Removing host-mta' "$OUT" "simulated removal: nothing removed"
 t_eq "$(tree_state "$R")" "$before" "simulated removal: target identical to before"
@@ -365,6 +367,11 @@ t_eq "$RC" "2" "normal, update fails: exit 2"
 t_grep 'apt-get update FAILED' "$OUT" "normal, update fails: says so"
 t_eq "$(tree_state "$R")" "$before" "normal, update fails: target identical to before"
 t_nogrep '^apt-get -y .*dselect-upgrade|set-selections' "$CALLS" "normal, update fails: nothing installed"
+# Nothing reached dpkg, so the rollback is complete; the lists are refreshed
+# (the rolledback hook) before that is said.
+t_grep 'apt: rolled back; the target is as it was before this phase' "$OUT" "normal, update fails: as it was"
+t_eq "$(grep -E '^apt: apt-get update$|the target is as it was' "$OUT" | tail -2 | sed -E 's/.*(update|as it was).*/\1/' | tr '\n' ,)" \
+  "update,as it was," "normal, update fails: the refresh runs before the summary line"
 
 # --- a failed check rolls back, and apt's lists are refreshed for the old sources ------
 
@@ -475,7 +482,7 @@ new_env crossdpkg --codename forky
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --apt --codename trixie)"
 STUB_DPKG_S_RC=2 rr "yes\n" "$ARC" apt
-t_eq "$RC" "2" "cross, dpkg fails: exit 2"
+t_eq "$RC" "1" "cross, dpkg fails: exit 1 (refused, nothing written)"
 t_grep 'package-owned' "$OUT" "cross, dpkg fails: says ownership could not be checked"
 t_nogrep 'apply this phase' "$OUT" "cross, dpkg fails: refused before the prompt"
 t_eq "$(tree_state "$R")" "$before" "cross, dpkg fails: target unchanged"

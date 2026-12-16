@@ -187,6 +187,9 @@ userdel bob
 groupdel bob"
 t_eq "$(grep -E '^(userdel|groupdel|gpasswd) ' "$CALLS")" "$want" "failcheck: undo calls, newest first"
 t_grep 'accounts: undone' "$OUT" "failcheck: reports the undo"
+t_nogrep 'the target is as it was' "$OUT" "failcheck: no file-rollback claim"
+t_eq "$(grep -E 'accounts: undone|accounts: rolled back' "$OUT" | sed -E 's/^accounts: (undone|rolled back).*/\1/' | tr '\n' ,)" \
+  "undone,rolled back," "failcheck: the undo runs before the rollback is reported"
 same_as before "failcheck"
 
 # --- a failed apply step undoes what had been done --------------------------
@@ -232,7 +235,7 @@ t_eq "$(cat "$R/etc/passwd")" "$(cat "$E/passwd.before")" "pregroup: account lis
 new_env nofiles
 ARC="$(fx_archive "$E/b")"
 rr "yes\n" "$ARC" accounts
-t_eq "$RC" "2" "nofiles: an archive without account files refuses the phase"
+t_eq "$RC" "1" "nofiles: an archive without account files refuses the phase (exit 1, nothing written)"
 t_grep 'no account files' "$OUT" "nofiles: says why"
 t_eq "$(acct_calls)" "" "nofiles: no account tool called"
 

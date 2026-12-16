@@ -169,7 +169,11 @@ hostkeeper_ssh_tty "$run_line" || rc=$?
 
 case "$rc" in
   0)   echo "restore session finished (see the runner's summary above)." ;;
-  2)   echo "a phase failed and was rolled back; the run stopped there (see above)." >&2 ;;
+  1)   echo "the runner refused before writing (nothing written by the phase that refused;" >&2
+       echo "phases before it keep their changes), or sudo failed — see above." >&2 ;;
+  2)   echo "a phase failed after writing and was rolled back as far as it can be; the run" >&2
+       echo "stopped there. See the runner's lines above for what stays (packages, started" >&2
+       echo "services, accounts it could not undo)." >&2 ;;
   255) echo "the ssh connection failed or dropped during the session." >&2 ;;
   129|130|143) echo "the restore run was interrupted (exit ${rc})." >&2 ;;
   *)   echo "the runner stopped with exit ${rc} (refused, sudo failed, or an error) — see above." >&2 ;;

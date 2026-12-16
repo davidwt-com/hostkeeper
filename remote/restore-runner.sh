@@ -15,12 +15,16 @@
 # BACKUP_ROOT/pre-restore/<run>/<phase>/. A phase whose check fails after
 # writing is rolled back and the run stops.
 #
-# Exit codes: 0 finished; 1 refused before any write (bad arguments, not root,
-# bad archive, other distribution, no os-release); 2 a phase failed its check
-# (or its apply, or a post-apply step such as a service restart) and was
-# rolled back, or its staged files failed their check and nothing was
-# written; 130 interrupted (129 on hangup, 143 on
-# TERM). The staging tree is removed on every one of these.
+# Exit codes: 0 finished; 1 refused before writing: the whole run (bad
+# arguments, not root, bad archive, other distribution, no os-release, no
+# package list for apt) or one phase, before it wrote anything (its paths
+# could not be listed or previewed, its staged files failed their check, it
+# lacks what it needs); phases that ran before it keep their changes; 2 a
+# phase failed after writing (its apply, its check, or a post-apply step
+# such as a service restart) and was rolled back as far as it can be: file
+# phases completely, while apt, accounts, projects and services say what
+# stays; 130 interrupted (129 on hangup, 143 on TERM). The staging tree is
+# removed on every one of these.
 #
 # --root exists for the tests (every path is written under it); the local
 # script never passes it. The file is sourceable: rr_main runs only when it is
@@ -33,16 +37,27 @@
 #   rr_<name>_list      print NUL-separated paths relative to $STAGE (none
 #                       defined = an empty list, for phases with no rsync work)
 #   rr_<name>_preview   extra preview lines; add their count to PREVIEW_COUNT
-#   rr_<name>_precheck  validate staged files; nonzero = exit 2, nothing written
+#   rr_<name>_precheck  validate staged files; nonzero = exit 1, nothing written
 #   rr_<name>_apply     extra writes after the rsync apply; must record what it
 #                       overwrites/creates in $PRE_DIR so rr_rollback undoes it
 #   rr_<name>_check     the done check; nonzero = rollback + exit 2
 #   rr_<name>_after     post-apply actions, run only once the check passed;
 #                       nonzero = rollback + exit 2, like a failed check (so
 #                       it too must record in $PRE_DIR anything it creates)
-#   rr_<name>_rolledback  runs after a rollback, to bring running services
-#                       back in line with the restored files (a reload, a
-#                       restart); a failure here is reported, the exit stays 2
+#   rr_<name>_rolledback  runs after a rollback, before it is reported, to
+#                       undo what is not a file (accounts, volumes) and bring
+#                       running services back in line with the restored files
+#                       (a reload, a restart); a failure here is reported, the
+#                       exit stays 2
+#   rr_<name>_stays     after a rollback: prints what the rollback could not
+#                       undo (installed packages, started services) and
+#                       returns 0, or returns 1 when nothing stays. Without
+#                       it, or when it returns 1, the phase is reported as
+#                       "the target is as it was" (only if the rollback and
+#                       the rolledback hook both succeeded)
+#
+# A failure before anything is written (list, preview, precheck, or a phase's
+# own refusal) exits 1, "refused, nothing written"; one after exits 2.
 #
 # Hooks are called as conditions, so errexit does not apply inside them: they
 # must return nonzero themselves on failure. The current list is in $RR_LIST.
@@ -502,23 +517,23 @@ rr_run_phase() {
   RR_INCOMPLETE=""
   : > "$RR_LIST"
   if rr_has_hook "$phase" list && ! "rr_${phase}_list" > "$RR_LIST"; then
-    echo "$phase: could not list the archive's paths; nothing written" >&2
-    exit 2
+    echo "$phase: could not list the archive's paths; refused, nothing written" >&2
+    exit 1
   fi
   RR_PRUNED=()
   if ! rr_prune_symlinked_dirs "$RR_LIST" "$STAGE" "$ROOT"; then
-    echo "$phase: could not filter the path list; nothing written" >&2
-    exit 2
+    echo "$phase: could not filter the path list; refused, nothing written" >&2
+    exit 1
   fi
 
   PREVIEW_COUNT=0
   if [[ -s "$RR_LIST" ]] && ! rr_preview "$phase" "$RR_LIST" "$STAGE" "$ROOT"; then
-    echo "$phase: preview failed; nothing written" >&2
-    exit 2
+    echo "$phase: preview failed; refused, nothing written" >&2
+    exit 1
   fi
   if rr_has_hook "$phase" preview && ! "rr_${phase}_preview"; then
-    echo "$phase: preview failed; nothing written" >&2
-    exit 2
+    echo "$phase: preview failed; refused, nothing written" >&2
+    exit 1
   fi
   if (( PREVIEW_COUNT == 0 )); then
     if [[ -n "$RR_INCOMPLETE" ]]; then
@@ -535,8 +550,8 @@ rr_run_phase() {
   fi
 
   if rr_has_hook "$phase" precheck && ! "rr_${phase}_precheck"; then
-    echo "$phase: the staged files failed their check; nothing written" >&2
-    exit 2
+    echo "$phase: the staged files failed their check; refused, nothing written" >&2
+    exit 1
   fi
 
   if [[ -s "$RR_LIST" ]] && ! rr_apply "$phase" "$RR_LIST" "$STAGE" "$ROOT"; then rc=1; fi
@@ -561,13 +576,26 @@ rr_run_phase() {
       2) echo "$phase: check FAILED; rolling back" >&2 ;;
       *) echo "$phase: a post-apply step FAILED; rolling back" >&2 ;;
     esac
-    if rr_rollback "$phase"; then
-      echo "$phase: rolled back; the target is as it was before this phase" >&2
-    else
+    # Files first, then the phase's own undo (accounts, volumes, a reload),
+    # and only then is the result reported: "as it was" is said only when
+    # both succeeded and the phase reports nothing that stays.
+    local rb=0 hk=0
+    rr_rollback "$phase" || rb=1
+    if rr_has_hook "$phase" rolledback && ! "rr_${phase}_rolledback"; then hk=1; fi
+    if (( rb == 1 )); then
       echo "$phase: rollback INCOMPLETE; compare by hand against $PRE_DIR/$phase/" >&2
     fi
-    if rr_has_hook "$phase" rolledback && ! "rr_${phase}_rolledback"; then
-      echo "$phase: services may not match the rolled-back files; check them by hand" >&2
+    if (( hk == 1 )); then
+      if (( rb == 0 )); then
+        echo "$phase: rolled back the files, but the step after them FAILED (above); check by hand" >&2
+      else
+        echo "$phase: the step after the rollback FAILED too (above); check by hand" >&2
+      fi
+    fi
+    if rr_has_hook "$phase" stays && "rr_${phase}_stays" >&2; then
+      :
+    elif (( rb == 0 && hk == 0 )); then
+      echo "$phase: rolled back; the target is as it was before this phase" >&2
     fi
     echo "stopping: later phases were not offered" >&2
     exit 2
@@ -1048,6 +1076,7 @@ RR_APT_TODO=()      # filtered packages the host does not have in any state: the
                     # only ones fed to dpkg --set-selections
 RR_APT_KEPT=()      # cross mode: the archive's distribution sources/keyrings, not restored
 RR_APT_REVIEW=()    # cross mode: package-owned config that differs: not copied, listed
+RR_APT_DPKG=0       # the apply reached dpkg (a rollback leaves its changes)
 
 # rr_pkg_filter < dpkg --get-selections output: "<name> install" for every
 # install line, minus RR_APT_NEVER (matched against the name without its
@@ -1530,6 +1559,8 @@ rr_apt_apply() {
     return 0
   fi
   echo "apt: apt-cache dumpavail | dpkg --merge-avail"
+  # From here on dpkg's own state changes, which a rollback cannot undo.
+  RR_APT_DPKG=1
   if ! apt-cache dumpavail < /dev/null > "$WORK/apt.avail"; then
     echo "apt: apt-cache dumpavail FAILED; nothing was installed" >&2
     return 1
@@ -1583,6 +1614,15 @@ rr_apt_rolledback() {
   rr_apt_update "$WORK/apt-update.out" && return 0
   echo "apt: apt-get update after the rollback FAILED" >&2
   return 1
+}
+
+# rr_apt_stays: after a rollback, what it left: once dpkg was reached, the
+# packages installed and dpkg's selections and available list.
+rr_apt_stays() {
+  (( RR_APT_DPKG == 1 )) || return 1
+  echo "apt: rolled back the apt sources and config only: packages this run installed stay installed,"
+  echo "     and dpkg's selections and available list keep this run's changes. Remove packages by hand"
+  echo "     if they must go (apt.log under $PRE_DIR/ lists what the phase wrote)."
 }
 
 # rr_phase_apt: refuses, before anything is shown or written, an archive
@@ -1949,6 +1989,13 @@ rr_accounts_rolledback() {
   return $ok
 }
 
+# rr_accounts_stays: accounts writes no file the engine could put back; its
+# rollback is the step-by-step undo above (rr_accounts_rolledback).
+rr_accounts_stays() {
+  echo "accounts: rolled back step by step (the undo lines above), not from a copy of the"
+  echo "          account files: what an undo step could not do is named above"
+}
+
 # rr_phase_accounts: refuses, before anything is shown or written, an archive
 # without the account files.
 rr_phase_accounts() {
@@ -1956,7 +2003,7 @@ rr_phase_accounts() {
   for f in passwd group; do
     if [[ ! -f "$STAGE/etc/$f" || -L "$STAGE/etc/$f" ]]; then
       echo "accounts: no account files in archive (etc/passwd, etc/group); refusing the phase, nothing written" >&2
-      exit 2
+      exit 1
     fi
   done
   rr_run_phase accounts
@@ -2334,6 +2381,7 @@ RR_VOL_OK=()        # those the preview did not refuse
 RR_VOL_DONE=()      # those the apply restored
 RR_VOL_REFUSED=0    # volumes not restored
 RR_DOCKER=""        # "" (no volumes), active, or inactive (started on yes)
+RR_PROJ_STARTED=0   # the apply started docker (a rollback leaves it running)
 
 # rr_projects_find: where the nested project archives are, and which. The
 # place is found, not assumed: the old host's wrapper may have had another
@@ -2800,6 +2848,7 @@ rr_projects_apply() {
 
   if [[ "$RR_DOCKER" == inactive ]]; then
     echo "projects: systemctl start docker"
+    RR_PROJ_STARTED=1
     if ! systemctl start docker; then
       echo "projects: systemctl start docker FAILED" >&2
       return 1
@@ -2892,6 +2941,13 @@ rr_projects_rolledback() {
   return $ok
 }
 
+# rr_projects_stays: after a rollback, docker this run started stays running.
+rr_projects_stays() {
+  (( RR_PROJ_STARTED == 1 )) || return 1
+  echo "projects: rolled back the files and removed the volumes this run created, but"
+  echo "          docker, started by this run, stays running (stop it by hand if it must not run yet)"
+}
+
 # rr_phase_projects: find and stage the project archives, then refuse, before
 # anything is shown or written, when there are volumes to restore and docker
 # is not installed (the apt phase installs it). Docker that is installed but
@@ -2899,15 +2955,15 @@ rr_projects_rolledback() {
 rr_phase_projects() {
   rr_projects_find
   if ! rr_projects_stage; then
-    echo "projects: could not stage the project archives; nothing written" >&2
-    exit 2
+    echo "projects: could not stage the project archives; refused, nothing written" >&2
+    exit 1
   fi
   RR_DOCKER=""
   if (( ${#RR_VOL[@]} > 0 )); then
     if ! command -v docker > /dev/null || ! systemctl cat docker > /dev/null 2>&1; then
       echo "projects: the archive holds docker volumes, but docker is not installed on this host" >&2
       echo "          (the apt phase installs it); refusing the phase, nothing written" >&2
-      exit 2
+      exit 1
     fi
     if systemctl is-active --quiet docker; then RR_DOCKER=active; else RR_DOCKER=inactive; fi
   fi
@@ -3441,11 +3497,10 @@ rr_services_check() {
   return $ok
 }
 
-# rr_services_rolledback: services has no files to put back; what it started
+# rr_services_stays: services has no files to put back; what it started
 # stays started.
-rr_services_rolledback() {
-  echo "services: units started or restarted above stay as they are; check them by hand" >&2
-  return 0
+rr_services_stays() {
+  echo "services: nothing to put back: units started or restarted above stay as they are; check them by hand"
 }
 
 # rr_services_next: one line per compose project in the archive: the command

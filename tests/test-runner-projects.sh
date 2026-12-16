@@ -162,6 +162,17 @@ t_eq "$RC" "2" "rollback, new volume: exit 2"
 t_grep '^docker volume rm p_data$' "$CALLS" "rollback, new volume: docker volume rm p_data"
 t_nofile "$R/$VOLS/p_data" "rollback, new volume: the volume is gone"
 t_eq "$(docker_tree)" "$before" "rollback, new volume: target identical to before (but docker's volumes/ mtime)"
+t_eq "$(grep -n -E 'removed volume p_data|projects: rolled back' "$OUT" | cut -d: -f2- | sed -E 's/^projects: (removed volume|rolled back).*/\1/' | tr '\n' ,)" \
+  "removed volume,rolled back," "rollback, new volume: the volume is removed before the rollback is reported"
+t_grep 'projects: rolled back; the target is as it was before this phase' "$OUT" "rollback, new volume: as it was (docker was already running)"
+# Docker started by this run stays running: said, and no "as it was".
+new_env rollback-started
+ARC="$(fx_archive "$E/a" --project-volume p_data)"
+STUB_SYSTEMCTL_INACTIVE=docker RR_TEST_FAIL_CHECK=projects rr "yes\n" "$ARC" projects
+t_eq "$RC" "2" "rollback, docker started: exit 2"
+t_grep '^systemctl start docker$' "$CALLS" "rollback, docker started: docker was started"
+t_nogrep 'the target is as it was' "$OUT" "rollback, docker started: does not claim the target is as it was"
+t_grep 'docker, started by this run, stays running' "$OUT" "rollback, docker started: says docker stays running"
 
 # --- a volume in use: refused, listed, untouched --------------------------------------
 
@@ -212,7 +223,7 @@ new_env nodocker
 ARC="$(fx_archive "$E/a" --project-volume p_data)"
 before="$(tree_state "$R")"
 STUB_SYSTEMCTL_NOUNIT=docker rr "yes\n" "$ARC" projects
-t_eq "$RC" "2" "docker not installed: exit 2"
+t_eq "$RC" "1" "docker not installed: exit 1 (refused, nothing written)"
 t_grep 'docker is not installed' "$OUT" "docker not installed: says why"
 t_eq "$(tree_state "$R")" "$before" "docker not installed: nothing written"
 t_nogrep '^docker ' "$CALLS" "docker not installed: docker never called"
@@ -753,6 +764,8 @@ rules 22
 ARC="$(fx_archive "$E/a")"
 STUB_SYSTEMCTL_INACTIVE=fail2ban rr "yes\n" "$ARC" services
 t_eq "$RC" "2" "services, a unit stays down: exit 2"
+t_nogrep 'the target is as it was' "$OUT" "services, a unit stays down: no as-it-was claim"
+t_grep 'services: .*stay as they are' "$OUT" "services, a unit stays down: says the units stay"
 t_grep '^systemctl enable --now fail2ban$' "$CALLS" "services, a unit stays down: it was started"
 t_grep 'services: check FAILED' "$OUT" "services, a unit stays down: check failed"
 

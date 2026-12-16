@@ -320,13 +320,16 @@ t_eq "$RC" 1 "refused: exit 1"
 t_file "$STATE/run.log" "refused: runner was started"
 t_eq "$(home_listing)" "" "refused: uploads removed"
 t_nogrep 'WARNING' "$T_TMP/err.txt" "refused: no leftover warning"
-t_grep 'stopped with exit 1 \(refused, sudo failed, or an error\)' "$T_TMP/err.txt" "refused: reported"
+t_grep 'refused before writing' "$T_TMP/err.txt" "refused: reported as a refusal"
+t_grep 'nothing written by the phase that refused' "$T_TMP/err.txt" "refused: says the refusing phase wrote nothing"
 
 # A failed, rolled-back phase passes the runner's exit code through.
 reset_state
 STUB_RUN_RC=2 run_script "$ARC" etc
 t_eq "$RC" 2 "rolled back: exit 2"
-t_grep 'rolled back' "$T_TMP/err.txt" "rolled back: reported"
+t_grep 'failed after writing' "$T_TMP/err.txt" "rolled back: reported as a failure after writing"
+t_grep 'what stays' "$T_TMP/err.txt" "rolled back: points at what the rollback could not undo"
+t_nogrep 'a phase failed and was rolled back;' "$T_TMP/err.txt" "rolled back: no blanket rolled-back claim"
 t_eq "$(home_listing)" "" "rolled back: uploads removed"
 
 # --- interrupted after upload ------------------------------------------------------

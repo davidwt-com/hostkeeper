@@ -138,7 +138,13 @@ For a host that was rebuilt, moved, or lost its disk. It restores from a
    `yes`. Overwritten files are kept under `pre-restore/` in the backup
    root. A phase with nothing to change reports `already done`; one that
    had to refuse part of the archive reports `incomplete` with the reason.
-   A phase whose check fails is rolled back and the run stops (exit 2).
+   A phase that refuses before writing (its staged files fail their check,
+   or it lacks what it needs) stops the run with exit 1; phases before it
+   keep their changes. A phase that fails after writing is rolled back and
+   the run stops (exit 2): file phases (`sbin etc home root cron`) end as
+   they were, while `apt` (installed packages), `accounts` (undone step by
+   step), `projects` (docker, if it started it) and `services` (started
+   units) say what stays.
 4. **Bring the containers up**: after `services`, the agent proposes
    `compose-up <project> confirm`, which you approve per run.
 5. **Post-move checklist**: DNS, anything bound to the old IP, then

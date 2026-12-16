@@ -214,7 +214,7 @@ for v in S W; do
   before="$(tree_state "$R")"
   ARC="$(fx_archive "$E/a" --etc --codename trixie)"
   if [[ $v == S ]]; then STUB_DPKG_S_RC=2 rr "yes\n" "$ARC" etc; else STUB_DPKG_W_RC=2 rr "yes\n" "$ARC" etc; fi
-  t_eq "$RC" "2" "dpkg-query -$v fails: exit 2"
+  t_eq "$RC" "1" "dpkg-query -$v fails: exit 1 (refused, nothing written)"
   t_grep 'package-owned' "$OUT" "dpkg-query -$v fails: says ownership could not be checked"
   t_nogrep 'apply this phase' "$OUT" "dpkg-query -$v fails: refused before the prompt"
   t_eq "$(tree_state "$R")" "$before" "dpkg-query -$v fails: target unchanged"
@@ -227,7 +227,7 @@ new_env precheck
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --etc)"
 STUB_SUDOCHK_PRE_RC=1 rr "yes\n" "$ARC" etc
-t_eq "$RC" "2" "staged check fails: exit 2"
+t_eq "$RC" "1" "staged check fails: exit 1 (refused, nothing written)"
 t_grep 'visudo -cf' "$OUT" "staged check fails: says which check"
 t_eq "$(tree_state "$R")" "$before" "staged check fails: target unchanged"
 t_eq "$(ls -d "$B"/pre-restore/*/etc 2>/dev/null | wc -l)" "0" "staged check fails: nothing written (no PRE_DIR/etc/)"
@@ -238,7 +238,7 @@ new_env precheck-sshd
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --etc)"
 STUB_SSHD_PRE_RC=1 rr "yes\n" "$ARC" etc
-t_eq "$RC" "2" "staged sshd_config fails: exit 2"
+t_eq "$RC" "1" "staged sshd_config fails: exit 1 (refused, nothing written)"
 t_eq "$(tree_state "$R")" "$before" "staged sshd_config fails: target unchanged"
 
 # --- post-write check fails: rolled back ------------------------------------------
@@ -251,7 +251,7 @@ PRE="$(ls -d "$B"/pre-restore/*/ 2>/dev/null | tail -1)"
 t_eq "$RC" "2" "post-write check fails: exit 2"
 t_grep 'etc/ssh/sshd_config' "${PRE}etc.log" "post-write check fails: the apply really happened"
 t_grep 'sshd -t' "$OUT" "post-write check fails: says which check"
-t_grep 'rolled back' "$OUT" "post-write check fails: says so"
+t_grep 'etc: rolled back; the target is as it was before this phase' "$OUT" "post-write check fails: says so (file-only rollback)"
 t_eq "$(tree_state "$R")" "$before" "post-write check fails: target identical to before the phase"
 t_nogrep '^systemctl' "$CALLS" "post-write check fails: no unit or docker actions"
 
@@ -271,10 +271,13 @@ STUB_SYSTEMCTL_LINKS=1 STUB_SYSTEMCTL_FAIL="restart docker" rr "yes\n" "$ARC" et
 t_eq "$RC" "2" "docker restart fails: exit 2"
 t_grep '^systemctl enable foo.service$' "$CALLS" "docker restart fails: the unit had been enabled"
 t_grep 'restart docker' "$OUT" "docker restart fails: says which step"
-t_grep 'rolled back' "$OUT" "docker restart fails: rolled back"
+t_grep 'rolled back the files, but the step after them FAILED' "$OUT" "docker restart fails: files rolled back, docker's restart on them failed"
 t_eq "$(tree_state "$R")" "$before" "docker restart fails: target identical (enable links removed too)"
 t_eq "$(grep -c '^systemctl restart docker$' "$CALLS")" "2" "docker restart fails: docker restarted again on the old daemon.json"
 t_eq "$(tail -2 "$CALLS" | head -1)" "systemctl daemon-reload" "docker restart fails: daemon-reload after the rollback"
+# The stub fails that restart too, so docker is not back on the old file:
+# no "as it was".
+t_nogrep 'the target is as it was' "$OUT" "docker restart fails: no as-it-was claim while docker is down"
 t_nogrep 'open a second session' "$OUT" "docker restart fails: no success reminder"
 
 # --- cross-release mode -------------------------------------------------------------
@@ -326,7 +329,7 @@ mkdir -p "$R/var/lib/ucf/registry"
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --etc --codename trixie)"
 STUB_OWNED="$E/owned.txt" rr "yes\n" "$ARC" etc
-t_eq "$RC" "2" "cross, unreadable ucf registry: exit 2"
+t_eq "$RC" "1" "cross, unreadable ucf registry: exit 1 (refused, nothing written)"
 t_grep 'dpkg or ucf could not say whether /etc/.* is package-owned' "$OUT" "cross, unreadable ucf registry: says why"
 t_eq "$(tree_state "$R")" "$before" "cross, unreadable ucf registry: nothing written"
 

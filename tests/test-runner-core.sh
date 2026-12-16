@@ -369,7 +369,7 @@ RC=$?; cat "$OUT" >> "$ALL"
 PRE="$(pre_dir)"
 t_eq "$RC" "2" "rollback: exit 2"
 t_grep 'hk-new' "${PRE}sbin.log" "rollback: the apply really happened"
-t_grep 'rolled back' "$OUT" "rollback: says so"
+t_grep 'sbin: rolled back; the target is as it was before this phase' "$OUT" "rollback: says so (a file-only phase)"
 t_eq "$(tree_state "$R")" "$before" "rollback: target identical to before the phase"
 t_nofile "$B/restore/$STEM" "rollback: staging tree removed"
 
@@ -478,7 +478,7 @@ N=$((N + 1)); OUT="$T_TMP/out.$N.txt"
 printf 'yes\n' | ROOT="$R" PATH="$TF:$BIN:$PATH" fakeroot -- bash "$RUNNER" --root "$R" --backup-root "$B" "$ARC" home \
   > "$OUT" 2>&1
 RC=$?; cat "$OUT" >> "$ALL"
-t_eq "$RC" "2" "tarfail: exit 2"
+t_eq "$RC" "1" "tarfail: exit 1 (refused, nothing written)"
 t_grep 'home: could not list the archive' "$OUT" "tarfail: says the listing failed"
 t_nogrep 'apply this phase' "$OUT" "tarfail: no prompt"
 t_eq "$(tree_state "$R")" "$before" "tarfail: nothing written"
