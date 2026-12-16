@@ -75,7 +75,7 @@ section() {
 # calls_seq: the apt/dpkg calls of the last run that can change something,
 # one per line (the preview's read-only simulation calls, apt-get -s and
 # apt-cache policy, are left out; tests of their own check them).
-calls_seq() { grep -E '^(apt-get|apt-cache|dpkg) ' "$CALLS" | grep -v -E '^(apt-get -s |apt-cache policy )'; }
+calls_seq() { grep -E '^(apt-get|apt-cache|dpkg) ' "$CALLS" | grep -v -E '^(apt-get -s |apt-cache policy( |$))'; }
 
 # installed <name>...: a STUB_INSTALLED file for this env.
 installed() { if [[ $# -gt 0 ]]; then printf '%s\n' "$@" > "$E/installed.txt"; else : > "$E/installed.txt"; fi; }
@@ -268,7 +268,7 @@ ARC="$B/host/$FX_NAME"   # where the runner moved it
 STUB_INSTALLED="$E/installed.txt" STUB_APT_SIM_UPGRADE="$T_TMP/sim-upgrade.txt" \
   STUB_APT_SIM_INSTALL="$T_TMP/sim-install.txt" rr "no\n" "$ARC" apt
 t_eq "$RC" "0" "simulation: exit 0"
-t_eq "$(section 'also upgraded by the apply (2;' "$OUT")" "    upgrade libc6
+t_eq "$(section 'also upgraded by the apply (2)' "$OUT")" "    upgrade libc6
     upgrade login" "simulation: the upgrades are listed by name, once each"
 t_eq "$(section 'also installed as dependencies (1)' "$OUT")" "    depends + libfoo1" \
   "simulation: a new dependency is listed; the package to install itself is not"
@@ -279,11 +279,47 @@ t_grep '^apt-get -s install --no-remove docker-ce$' "$CALLS" "simulation: the pa
 t_nogrep '^apt-get (update|-y)|^dpkg --(merge|set)' "$CALLS" "simulation, answered no: nothing but the read-only calls"
 t_nogrep 'Debian:13|2\.41' "$OUT" "simulation: names only, no versions or origins"
 
-# A package apt does not know yet (its source comes with this phase) is not
-# simulated, and says so.
+t_grep '^  simulated with apt-get -s on apt.s current package lists\. The apply runs apt-get$' "$OUT" \
+  "simulation: the preview says it used apt's current lists"
+
+# A package apt does not know yet (its source comes with this phase, or the
+# lists are stale) is not simulated, and says so. With nothing found at all,
+# the caveat about apt-get update is still printed.
 STUB_INSTALLED="$E/installed.txt" STUB_APT_UNKNOWN=docker-ce rr "no\n" "$ARC" apt
 t_eq "$(section 'not simulated (1;' "$OUT")" "    docker-ce" "simulation: an unknown package is listed as not simulated"
+t_grep 'not simulated \(1; not in apt.s current lists: their source may come with this phase, or the lists are stale\)' \
+  "$OUT" "simulation: the not-simulated reason names both causes"
 t_nogrep '^apt-get -s install' "$CALLS" "simulation: an unknown package is not passed to apt-get -s install"
+t_grep 'update first, which can upgrade or pull in more than is listed here' "$OUT" \
+  "simulation, nothing found: the apt-get update caveat is still printed"
+t_nogrep 'also upgraded|depends \+' "$OUT" "simulation, nothing found: no upgrade or dependency lines"
+
+# apt's package lists are empty (apt-get update never ran): said plainly.
+STUB_INSTALLED="$E/installed.txt" STUB_APT_NOLISTS=1 rr "no\n" "$ARC" apt
+t_grep "warn: apt's package lists are empty \(apt-get update has not run on this host\)" "$OUT" \
+  "simulation, empty lists: the preview says the lists are empty"
+t_grep "upgrade or pull in packages that are not listed here" "$OUT" "simulation, empty lists: and what that means"
+t_eq "$(section "not simulated (1; apt's package lists are empty)" "$OUT")" "    docker-ce" \
+  "simulation, empty lists: not simulated, for that reason"
+t_nogrep 'their source may come' "$OUT" "simulation, empty lists: not blamed on the package's source"
+
+# apt translates its labels; sudo keeps LANG and LC_*. The stub prints a
+# translated "Candidate:" under any locale but LC_ALL=C (C.UTF-8 here: it
+# exists everywhere), so only a pinned locale finds it.
+STUB_INSTALLED="$E/installed.txt" LC_ALL=C.UTF-8 rr "no\n" "$ARC" apt
+t_grep '^apt-get -s install --no-remove docker-ce$' "$CALLS" "simulation, translated locale: apt-cache policy is still read (LC_ALL=C)"
+t_nogrep 'not simulated' "$OUT" "simulation, translated locale: nothing wrongly listed as not simulated"
+
+# apt-cache policy itself fails: said so, and refused on yes.
+new_env polfail
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_APT_POLICY_RC=100 rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "policy fails: exit 2"
+t_grep 'warn: apt-cache policy FAILED' "$OUT" "policy fails: the preview names apt-cache policy"
+t_nogrep 'apt-get -s FAILED' "$OUT" "policy fails: not blamed on apt-get -s"
+t_grep '^    E: stub policy failure$' "$OUT" "policy fails: apt's error line shown"
+t_eq "$(tree_state "$R")" "$before" "policy fails: target identical to before"
 
 # The simulation fails: listed in the preview, refused on yes, nothing written.
 new_env simfail

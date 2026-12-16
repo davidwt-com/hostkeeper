@@ -60,7 +60,14 @@
 #                         exits with this code
 #   STUB_APT_UNKNOWN      whitespace-separated packages `apt-cache policy`
 #                         does not know (no output for them); it reports every
-#                         other one with a candidate
+#                         other one with a candidate. Like apt, it translates
+#                         its labels: "Candidate:" only with LC_ALL=C, the
+#                         German "Kandidat:" otherwise. With no names, it lists
+#                         dpkg's status file and one repository's Packages
+#   STUB_APT_NOLISTS      when set, `apt-cache policy` knows no package and
+#                         lists no repository (apt-get update never ran)
+#   STUB_APT_POLICY_RC    when set, `apt-cache policy` prints an E: line and
+#                         exits with this code
 #   STUB_INSTALLED        file of package names (or "name state" lines) that
 #                         `dpkg --get-selections` reports
 #   STUB_DOCKER_INUSE     whitespace-separated volume names that
@@ -256,10 +263,20 @@ case "$name" in
     if [[ "${1:-}" == "dumpavail" ]]; then printf 'Package: stub-package\nVersion: 1.0\n\n'; fi
     if [[ "${1:-}" == "policy" ]]; then
       shift
+      if [[ -n "${STUB_APT_POLICY_RC:-}" ]]; then echo "E: stub policy failure" >&2; exit "$STUB_APT_POLICY_RC"; fi
+      cand="Kandidat:"
+      if [[ "${LC_ALL:-}" == C ]]; then cand="Candidate:"; fi
+      if [[ $# -eq 0 ]]; then
+        printf 'Package files:\n 100 /var/lib/dpkg/status\n     release a=now\n'
+        if [[ -z "${STUB_APT_NOLISTS:-}" ]]; then
+          printf ' 500 http://deb.debian.org/debian trixie/main amd64 Packages\n     release o=Debian,n=trixie\n'
+        fi
+        printf 'Pinned packages:\n'
+      fi
       for a in "$@"; do
-        [[ "$a" == -* ]] && continue
+        [[ "$a" == -* || -n "${STUB_APT_NOLISTS:-}" ]] && continue
         for u in ${STUB_APT_UNKNOWN:-}; do [[ "$u" == "$a" ]] && continue 2; done
-        printf '%s:\n  Installed: (none)\n  Candidate: 1.0-1\n  Version table:\n' "$a"
+        printf '%s:\n  Installed: (none)\n  %s 1.0-1\n  Version table:\n' "$a" "$cand"
       done
     fi
     exit 0

@@ -383,16 +383,25 @@ net_ok() { timeout 180 apt-get update -qq > /dev/null 2>&1; }
 # --- apt: a real install from the archived selections --------------------------
 case_apt() {
   local ov="$T_TMP/ov" v0
-  if ! net_ok; then
-    echo "skipped: no network"
-    return 0
-  fi
   mkdir -p "$ov"
   printf 'tree\t\t\t\t\tinstall\nbash\t\t\t\t\tinstall\nlinux-image-amd64\t\tinstall\n' > "$ov/pkg-selections.txt"
   ARC="$(fx_archive "$T_TMP/a" --overlay "$ov")"
+  # The image ships with empty package lists, as a host where apt-get update
+  # never ran: the preview (answered no) must say so, read from real apt.
+  rr "no\n" "$ARC" apt
+  t_rc 0 "apt, empty lists: exit 0"
+  t_grep "^  warn: apt's package lists are empty" "$OUT" "apt, empty lists: the preview says the lists are empty"
+  t_grep "^  not simulated \\(1; apt's package lists are empty\\):$" "$OUT" "apt, empty lists: tree not simulated, for that reason"
+  if ! net_ok; then
+    echo "skipped: no network"
+    t_done
+    exit 0
+  fi
   v0="$(pkg_versions)"
   rr "yes\n" "$ARC" apt
   t_rc 0 "apt: exit 0"
+  t_grep "^  simulated with apt-get -s on apt's current package lists" "$OUT" "apt: the preview says which lists it simulated on"
+  t_nogrep 'not simulated' "$OUT" "apt: with current lists, tree is simulated"
   t_preview_covers "$v0" "apt: every package the apply also upgraded or pulled in was in the preview"
   t_grep '^    tree$' "$OUT" "apt: tree is listed to install"
   t_nogrep '^    linux-image-amd64$' "$OUT" "apt: the kernel package is filtered out"

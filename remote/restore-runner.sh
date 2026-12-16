@@ -1336,41 +1336,58 @@ rr_apt_preview() {
 #     which is what the apply upgrades;
 #   - apt-get -s install --no-remove <packages to install>: those packages
 #     and their dependencies.
-# Both use apt's current package lists. The apply runs apt-get update first,
-# which can add to this, and a package whose source this phase restores is
-# not known to apt yet: it is listed as not simulated (by apt-cache policy:
-# no candidate). A failed simulation (including one where apt would have to
-# remove a package) sets RR_APT_SIM_FAILED, and rr_apt_precheck then
-# refuses the phase before anything is written.
+# Both use apt's package lists as they are now; the apply runs apt-get
+# update first, which can add to this, and the preview always says so (and
+# says so louder when the lists are empty). A package to install that apt
+# shows no candidate for (apt-cache policy) is listed as not simulated. A
+# failed step (apt-cache policy, or a simulation, including one where apt
+# would have to remove a package) sets RR_APT_SIM_FAILED, and
+# rr_apt_precheck then refuses the phase before anything is written. apt
+# translates its labels, and sudo keeps LANG and LC_*: every call whose
+# output is parsed runs with LC_ALL=C.
 RR_APT_SIM_FAILED=0
 rr_apt_simulate() {
-  local out="$WORK/apt-sim.out" known="$WORK/apt-sim.known" p n k ok=1
+  local out="$WORK/apt-sim.out" pol="$WORK/apt-sim.policy" known="$WORK/apt-sim.known"
+  local p n k failed="" nolists=0
   local -a kn=() unk=() up=() dep=()
   local -A todo=()
   RR_APT_SIM_FAILED=0
   for p in "${RR_APT_TODO[@]}"; do todo[$p]=1 todo[${p%%:*}]=1; done
-  # Names apt prints as "<name>:" with a "Candidate:" line under them.
-  if ! apt-cache policy "${RR_APT_TODO[@]}" < /dev/null 2> /dev/null | awk '
-       /^[^ \t].*:$/ { n = substr($0, 1, length($0) - 1); next }
-       n != "" && $1 == "Candidate:" { if ($2 != "(none)") print n; n = "" }' > "$known"; then
-    ok=0
-  fi
-  for p in "${RR_APT_TODO[@]}"; do
-    if grep -qxF -e "$p" -e "${p%%:*}" "$known"; then kn+=("$p"); else unk+=("$p"); fi
-  done
   : > "$out"
-  if (( ok == 1 )); then
-    apt-get -s dselect-upgrade --no-remove < /dev/null >> "$out" 2>&1 || ok=0
+  # With no names, policy lists the package files apt has: only dpkg's own
+  # status file (no repository line) means apt-get update has never run.
+  if LC_ALL=C apt-cache policy < /dev/null > "$pol" 2>> "$out"; then
+    if ! grep -q -E '^ *-?[0-9]+ [a-z][a-z0-9+.-]*:' "$pol"; then nolists=1; fi
+  else
+    failed="apt-cache policy"
   fi
-  if (( ok == 1 && ${#kn[@]} > 0 )); then
-    apt-get -s install --no-remove "${kn[@]}" < /dev/null >> "$out" 2>&1 || ok=0
+  # Names apt prints as "<name>:" with a "Candidate:" line under them.
+  if [[ -z "$failed" ]]; then
+    if LC_ALL=C apt-cache policy "${RR_APT_TODO[@]}" < /dev/null > "$pol" 2>> "$out"; then
+      awk '/^[^ \t].*:$/ { n = substr($0, 1, length($0) - 1); next }
+           n != "" && $1 == "Candidate:" { if ($2 != "(none)") print n; n = "" }' "$pol" > "$known"
+    else
+      failed="apt-cache policy"
+    fi
   fi
-  if grep -q '^E:' "$out"; then ok=0; fi
-  if (( ok == 0 )); then
+  if [[ -z "$failed" ]]; then
+    for p in "${RR_APT_TODO[@]}"; do
+      if grep -qxF -e "$p" -e "${p%%:*}" "$known"; then kn+=("$p"); else unk+=("$p"); fi
+    done
+    LC_ALL=C apt-get -s dselect-upgrade --no-remove < /dev/null >> "$out" 2>&1 || failed="apt-get -s"
+  fi
+  if [[ -z "$failed" && ${#kn[@]} -gt 0 ]]; then
+    LC_ALL=C apt-get -s install --no-remove "${kn[@]}" < /dev/null >> "$out" 2>&1 || failed="apt-get -s"
+  fi
+  if [[ -z "$failed" ]] && grep -q '^E:' "$out"; then failed="apt-get -s"; fi
+  if [[ -n "$failed" ]]; then
     RR_APT_SIM_FAILED=1
-    echo "  warn: apt-get -s FAILED: the packages the apply would also change cannot be listed;"
-    echo "        answering yes refuses the phase (nothing written). apt said:"
-    grep '^E:' "$out" | sed -E 's#://[^/[:space:]@]*@#://***@#g; s/^/    /'
+    echo "  warn: $failed FAILED: the packages the apply would also change cannot be listed;"
+    echo "        answering yes refuses the phase (nothing written)."
+    if grep -q '^E:' "$out"; then
+      echo "        apt said:"
+      grep '^E:' "$out" | sed -E 's#://[^/[:space:]@]*@#://***@#g; s/^/    /'
+    fi
     return 0
   fi
   # "Inst <name> [<old>] (<new> ...)" is an upgrade; without [<old>], new.
@@ -1379,8 +1396,16 @@ rr_apt_simulate() {
     elif [[ -z "${todo[$n]:-}" && -z "${todo[${n%%:*}]:-}" ]]; then dep+=("$n")
     fi
   done < <(awk '$1 == "Inst" { print $2, ($3 ~ /^\[/ ? "u" : "n") }' "$out" | LC_ALL=C sort -u)
+  if (( nolists == 1 )); then
+    echo "  warn: apt's package lists are empty (apt-get update has not run on this host), so"
+    echo "        nothing could be simulated. The apply runs apt-get update first and may then"
+    echo "        upgrade or pull in packages that are not listed here."
+  else
+    echo "  simulated with apt-get -s on apt's current package lists. The apply runs apt-get"
+    echo "  update first, which can upgrade or pull in more than is listed here."
+  fi
   if [[ ${#up[@]} -gt 0 ]]; then
-    echo "  also upgraded by the apply (${#up[@]}; apt-get -s on apt's current lists, before its apt-get update):"
+    echo "  also upgraded by the apply (${#up[@]}):"
     printf '    upgrade %s\n' "${up[@]}"
   fi
   if [[ ${#dep[@]} -gt 0 ]]; then
@@ -1388,7 +1413,11 @@ rr_apt_simulate() {
     printf '    depends + %s\n' "${dep[@]}"
   fi
   if [[ ${#unk[@]} -gt 0 ]]; then
-    echo "  not simulated (${#unk[@]}; apt does not know them yet: their source may come with this phase):"
+    if (( nolists == 1 )); then
+      echo "  not simulated (${#unk[@]}; apt's package lists are empty):"
+    else
+      echo "  not simulated (${#unk[@]}; not in apt's current lists: their source may come with this phase, or the lists are stale):"
+    fi
     printf '    %s\n' "${unk[@]}"
   fi
   PREVIEW_COUNT=$((PREVIEW_COUNT + ${#up[@]} + ${#dep[@]}))
