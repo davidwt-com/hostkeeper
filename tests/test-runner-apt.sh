@@ -485,13 +485,21 @@ t_eq "$(tree_state "$R")" "$before" "cross, dpkg fails: target unchanged"
 new_env nolist
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --apt --no-pkg-list)"
-rr "yes\n" "$ARC" apt
-t_eq "$RC" "2" "no package list: exit 2"
+rr "yes\n" "$ARC" sbin apt
+t_eq "$RC" "1" "no package list: exit 1 (refused, nothing written)"
 t_grep 'no package list in archive' "$OUT" "no package list: says so"
 t_nogrep 'apply this phase' "$OUT" "no package list: refused before the prompt"
 t_eq "$(tree_state "$R")" "$before" "no package list: target unchanged"
 t_eq "$(ls -d "$B"/pre-restore/* 2>/dev/null | wc -l)" "0" "no package list: nothing written"
 t_nofile "$B/restore/$STEM" "no package list: staging tree removed"
+# Refused before staging, in the archive's name scan, so no earlier phase
+# (sbin here) ran and the archive was not moved.
+t_nogrep '^== sbin' "$OUT" "no package list: refused before any phase ran"
+t_file "$ARC" "no package list: the archive was not moved (refused before staging)"
+t_nofile "$B/host" "no package list: nothing staged"
+# Without apt among the phases, the missing list does not matter.
+rr "" "$ARC" sbin
+t_eq "$RC" "0" "no package list, apt not named: exit 0"
 
 # --- no content leaks ------------------------------------------------------------------------
 

@@ -134,13 +134,14 @@ rr_check_name() {
     || rr_refuse "bad archive name '$ARC_NAME' (expected YYYYMMDD-HHMMSS.tar.gz)"
   [[ -f "$ARCHIVE" ]] || rr_refuse "no such archive: $ARCHIVE"
   # One full read proves the archive is readable and notes the type ("-" =
-  # regular file) of the members release detection may need, and, as
+  # regular file) of the members release detection may need and of the apt
+  # phase's package list (rr_main refuses before staging without it), and, as
   # "o home/<x>/ <owner>/<group>", the recorded owner of each top-level home
   # directory (for rr_home_refusals).
   RR_MEMBERS="$(
     set -o pipefail
     LC_ALL=C tar -tvzf "$ARCHIVE" 2> /dev/null \
-      | awk -v want="${RR_RELEASE_FILES[*]}" '
+      | awk -v want="${RR_RELEASE_FILES[*]} pkg-selections.txt" '
           BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) c[w[i]] = 1 }
           ($6 in c) { print substr($1, 1, 1) " " $6 }
           NF == 6 && substr($1, 1, 1) == "d" && $6 ~ /^home\/[^\/]+\/$/ { print "o " $6 " " $2 }'
@@ -1589,7 +1590,7 @@ rr_apt_rolledback() {
 rr_phase_apt() {
   if [[ ! -f "$STAGE/pkg-selections.txt" || -L "$STAGE/pkg-selections.txt" ]]; then
     echo "apt: no package list in archive (pkg-selections.txt); refusing the phase, nothing written" >&2
-    exit 2
+    exit 1
   fi
   rr_run_phase apt
 }
@@ -3468,6 +3469,11 @@ rr_main() {
   command -v rsync > /dev/null || rr_refuse "rsync is not installed on this host"
   command -v perl > /dev/null || rr_refuse "perl is not installed on this host"
   rr_release_check
+  # The apt phase cannot run without the package list: refuse now, before
+  # staging, rather than after earlier work (as for os-release).
+  if [[ " ${PHASES[*]} " == *" apt "* ]] && ! rr_member_file pkg-selections.txt; then
+    rr_refuse "no package list in archive (pkg-selections.txt), which the apt phase needs; name the other phases to run without it"
+  fi
   rr_stage
 
   echo "mode: $MODE; phases: ${PHASES[*]}"
