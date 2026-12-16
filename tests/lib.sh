@@ -22,8 +22,17 @@ t_grep() {
 }
 
 # t_nogrep <pattern> <file> <label>  (passes if it does NOT match)
+# Only grep's "no match" (1) passes: a file that is missing or unreadable
+# (2) fails, or a run that never wrote its output would pass every check.
+# grep's status, not a -f test, so that <(...) (a pipe) works as before.
 t_nogrep() {
-  if grep -q -E -e "$1" "$2" 2>/dev/null; then _t_fail "$3" "unexpected match: $1" "in: $2"; else _t_ok; fi
+  local rc=0
+  grep -q -E -e "$1" "$2" 2>/dev/null || rc=$?
+  case $rc in
+    0) _t_fail "$3" "unexpected match: $1" "in: $2" ;;
+    1) _t_ok ;;
+    *) _t_fail "$3" "missing or unreadable: $2" ;;
+  esac
 }
 
 # t_file <path> <label>
