@@ -49,6 +49,9 @@
 #                         `systemctl is-active [--quiet] <unit>` reports as not
 #                         active (exit 3), e.g. a host without docker; every
 #                         other unit is active
+#   STUB_SYSTEMCTL_KILL   "SIG ARGS": every `systemctl ARGS` (exactly) first
+#                         sends SIG to its parent, the runner (e.g. "INT
+#                         restart ssh": a Ctrl-C while that runs)
 #   STUB_SYSTEMCTL_FAIL   `systemctl <args>` exits 1 when <args> equals this
 #                         string exactly (e.g. "restart docker")
 #   STUB_SYSTEMCTL_LINKS  when set, `systemctl enable <unit>` creates the
@@ -431,6 +434,9 @@ case "$name" in
     exit 0
     ;;
   systemctl)
+    if [[ -n "${STUB_SYSTEMCTL_KILL:-}" && "$*" == "${STUB_SYSTEMCTL_KILL#* }" ]]; then
+      kill -s "${STUB_SYSTEMCTL_KILL%% *}" "$PPID"
+    fi
     if [[ -n "${STUB_SYSTEMCTL_FAIL:-}" && "$*" == "$STUB_SYSTEMCTL_FAIL" ]]; then exit 1; fi
     if [[ "${1:-}" == "is-active" ]]; then
       for u in ${STUB_SYSTEMCTL_INACTIVE:-}; do

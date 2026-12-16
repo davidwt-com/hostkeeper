@@ -1003,14 +1003,13 @@ t_grep 'ufw is active and its restored rules do not admit every ssh port' "$OUT"
 t_grep 'sshd -T -C user=<you>' "$OUT" "hold, firewall blocks the old port: the recovery steps"
 t_grep 'services: incomplete: .*ssh NOT put back' "$OUT" "hold, firewall blocks the old port: incomplete"
 
-# The session hangs up during the hold (the lockout itself, most likely):
-# caught, and ssh is put back all the same, with the rest of the run's output
-# in a root-only log as the terminal is gone. hup_test <name> <close>: send
-# the hangup; with <close> 1 the terminal then ends (the writer closes), with
-# 0 it never reports an end (sudo's own pty need not), so only the hold's
-# timed reads notice the hangup.
-hup_test() {
-  local name=$1 close=$2 bg log
+# hold_bg <name>: an env whose etc phase restored /etc/ssh (ssh0 is its tree
+# before), then services started in the background as its own job (set -m:
+# without job control bash would start it with INT ignored, which no trap can
+# undo), its terminal a fifo (fd 3 the writer), waited for until it reaches
+# the hold. Sets HOLD_BG.
+hold_bg() {
+  local name=$1
   new_env "$name" --etc
   rules 22
   ssh0="$(tree_state "$R/etc/ssh")"
@@ -1024,16 +1023,32 @@ hup_test() {
   STUB_SYSTEMCTL_SINCE=$SINCE ROOT="$R" PATH="$BIN:$PATH" fakeroot -i "$E/fakeroot.state" -s "$E/fakeroot.state" -- \
     bash -c 'echo $$ > "$0"; exec bash "$@"' "$E/pid" \
     "$RUNNER" --root "$R" --backup-root "$B" "${RR_ARGS[@]}" "$ARC" services < "$E/fifo" > "$E/out" 2>&1 3>&- &
-  bg=$!
+  HOLD_BG=$!
   set +m
   for _ in $(seq 1 100); do grep -q 'type ok once' "$E/out" 2>/dev/null && break; sleep 0.1; done
   t_grep 'type ok once' "$E/out" "$name: the runner reached the hold"
+}
+
+# hold_bg_wait: wait (bounded: the hold notices a signal within one 2-second
+# slice) for the background run, then kill it if it is still there. Sets RC.
+hold_bg_wait() {
+  for _ in $(seq 1 100); do kill -0 "$HOLD_BG" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$(cat "$E/pid")" 2>/dev/null
+  wait "$HOLD_BG"; RC=$?
+}
+
+# The session hangs up during the hold (the lockout itself, most likely):
+# caught, and ssh is put back all the same, with the rest of the run's output
+# in a root-only log as the terminal is gone. hup_test <name> <close>: send
+# the hangup; with <close> 1 the terminal then ends (the writer closes), with
+# 0 it never reports an end (sudo's own pty need not), so only the hold's
+# timed reads notice the hangup.
+hup_test() {
+  local name=$1 close=$2 log
+  hold_bg "$name"
   kill -HUP "$(cat "$E/pid")" 2>/dev/null
   if [[ $close == 1 ]]; then sleep 0.2; exec 3>&-; fi
-  # Bounded: the hold notices within one 2-second slice.
-  for _ in $(seq 1 100); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
-  kill -KILL "$(cat "$E/pid")" 2>/dev/null
-  wait "$bg"; RC=$?
+  hold_bg_wait
   if [[ $close == 0 ]]; then exec 3>&-; fi
   log="$(ls "$B"/pre-restore/*/hold.log 2>/dev/null | tail -1)"
   cat "$E/out" ${log:+"$log"} >> "$ALL"
@@ -1045,6 +1060,54 @@ hup_test() {
 }
 hup_test hold-hup 1
 hup_test hold-hup-open 0
+
+# Ctrl-C (or a TERM) during the hold, the terminal still there: "not ok", ssh
+# put back, the output still on the terminal. sig_test <name> <signal>.
+sig_test() {
+  local name=$1 sig=$2
+  hold_bg "$name"
+  kill -s "$sig" "$(cat "$E/pid")" 2>/dev/null
+  hold_bg_wait
+  exec 3>&-
+  cat "$E/out" >> "$ALL"
+  t_eq "$RC" "0" "$name: the run goes on to its end (exit 0, not killed by $sig)"
+  t_grep "interrupted \\($sig\\) during the hold; putting ssh back" "$E/out" "$name: caught, says so on the terminal"
+  t_grep 'services: ssh restarted on its pre-restore configuration' "$E/out" "$name: ssh put back"
+  t_grep 'services: incomplete: .*new login not confirmed, ssh put back' "$E/out" "$name: incomplete"
+  t_grep 'restore run finished' "$E/out" "$name: the run reaches its normal end"
+  t_eq "$(ls "$B"/pre-restore/*/hold.log 2>/dev/null | wc -l)" "0" "$name: no hold.log (the terminal is still there)"
+  t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "$name: /etc/ssh identical to before the restore"
+}
+sig_test hold-int INT
+sig_test hold-term TERM
+
+# A Ctrl-C while ssh is being restarted (before the hold): the hold asks
+# nothing and puts ssh back at once (the queued "ok" is never read); a second
+# one, while the revert restarts ssh, does not stop it. The stub signals the
+# runner on every `systemctl restart ssh`, so on both.
+new_env hold-int-steps --etc
+rules 22
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+STUB_SYSTEMCTL_KILL="INT restart ssh" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+t_eq "$RC" "0" "INT during the steps: the run goes on to its end (exit 0, not 130)"
+t_nogrep 'type ok once' "$OUT" "INT during the steps: no prompt"
+t_nogrep 'new login confirmed' "$OUT" "INT during the steps: the queued ok is not taken"
+t_grep 'interrupted \(INT\) before the hold; putting ssh back' "$OUT" "INT during the steps: says so"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "2" "INT during the revert: its ssh restart still runs"
+t_grep 'services: ssh restarted on its pre-restore configuration' "$OUT" "INT during the revert: the revert completes"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "INT during the steps: /etc/ssh identical to before the restore"
+t_grep 'services: incomplete: .*new login not confirmed, ssh put back' "$OUT" "INT during the steps: incomplete"
+t_grep 'restore run finished' "$OUT" "INT during the steps: the run reaches its normal end"
+# A Ctrl-C right after ufw was restarted: ssh is not restarted at all, and the
+# hold goes straight to the ufw recovery.
+STUB_SYSTEMCTL_KILL="INT restart ufw" STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+t_eq "$RC" "0" "INT after the ufw restart: exit 0"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "0" "INT after the ufw restart: ssh not restarted"
+t_nogrep 'new login confirmed' "$OUT" "INT after the ufw restart: the queued ok is not taken"
+t_grep 'ufw disable' "$OUT" "INT after the ufw restart: the ufw recovery"
+t_grep 'services: incomplete: .*new login not confirmed' "$OUT" "INT after the ufw restart: incomplete"
 
 # --- a unit that does not come up fails the check; a missing one is listed -------------
 

@@ -307,6 +307,16 @@ rr_interrupted() {
   exit 130
 }
 
+# rr_run_traps: the run's signal handling, set by rr_stage and set again
+# after the services hold (which catches these for a while): an interrupt
+# ends the run (rr_interrupted), and so do a hangup and a TERM.
+rr_run_traps() {
+  trap rr_interrupted INT
+  # A dropped ssh session arrives as HUP.
+  trap 'exit 129' HUP
+  trap 'exit 143' TERM
+}
+
 # rr_stage: move the archive into BACKUP_ROOT/host/ (0700 dir, 0600 file, the
 # same place host-backup writes) and extract it into $STAGE (0700). The first
 # write of the run; everything before it only reads.
@@ -314,10 +324,7 @@ rr_stage() {
   local dest="$BACKUP_ROOT/host/$ARC_NAME"
   mkdir -p "$BACKUP_ROOT/host" "$BACKUP_ROOT/restore"   # umask 077: new dirs are 0700
   trap rr_cleanup EXIT
-  trap rr_interrupted INT
-  # A dropped ssh session arrives as HUP.
-  trap 'exit 129' HUP
-  trap 'exit 143' TERM
+  rr_run_traps
 
   # A re-run may name the copy that is already in place.
   if [[ ! "$ARCHIVE" -ef "$dest" ]]; then
@@ -3117,7 +3124,8 @@ RR_SVC_SSH=""       # ssh's action (rr_svc_state), "" when ssh is left alone
 RR_SVC_PORTS=""     # the ssh ports rr_ufw_gate found admitted
 RR_UFW_FAIL=""      # why rr_ufw_gate last failed: ports or rules
 RR_SVC_DID=()       # ssh and ufw, once the apply acted on them (the hold)
-RR_HOLD_HUP=0       # the session hung up during the hold
+RR_HOLD_HUP=0       # the session hung up, from the ssh/ufw restart through the hold
+RR_HOLD_SIG=""      # INT or TERM, caught over the same span (rr_hold_traps)
 
 # rr_svc_conf <unit>: the unit's configuration, as ROOT-relative paths (that
 # may not exist): what the etc phase restores for it.
@@ -3612,6 +3620,7 @@ rr_services_preview() {
   local u st n=0 missing=0 p ufwbad=0 sshbad=0 out
   local -a extra=() why=()
   RR_SVC_PLAN=() RR_SVC_CHECK=() RR_SVC_UFW=0 RR_SVC_UFW_EN=0 RR_SVC_SSH="" RR_SVC_DID=()
+  RR_HOLD_HUP=0 RR_HOLD_SIG=""
   rr_svc_units > "$WORK/svc.units" || return 1
   mapfile -t extra < "$WORK/svc.units"
 
@@ -3669,7 +3678,9 @@ rr_services_preview() {
 
 # rr_services_steps: the plan, in order: the units, then ufw, then ssh, whose
 # guard is checked once more right before (a refusal then leaves ssh alone,
-# and the phase incomplete).
+# and the phase incomplete). From the ufw or ssh restart on, signals are
+# caught (rr_hold_traps); one caught after the ufw restart leaves ssh alone
+# too, as the operator asked the run to stop.
 rr_services_steps() {
   local u out
   for u in "${RR_SVC_PLAN[@]}"; do
@@ -3681,10 +3692,16 @@ rr_services_steps() {
       if ! systemctl enable ufw; then echo "services: systemctl enable ufw FAILED" >&2; return 1; fi
     fi
     echo "services: systemctl restart ufw"
+    rr_hold_traps
     RR_SVC_DID+=(ufw)
     if ! systemctl restart ufw; then echo "services: systemctl restart ufw FAILED" >&2; return 1; fi
   fi
   if [[ -n "$RR_SVC_SSH" ]]; then
+    if [[ $RR_HOLD_HUP -eq 1 || -n "$RR_HOLD_SIG" ]]; then
+      echo "services: interrupted after the ufw restart; ssh not restarted"
+      RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ssh not restarted"
+      return 0
+    fi
     if ! out="$(rr_ssh_gate)"; then
       echo "  warn: ssh left as it is: $out"
       RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ssh not restarted"
@@ -3695,10 +3712,23 @@ rr_services_steps() {
       RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ssh not restarted"
       return 0
     fi
+    rr_hold_traps
     RR_SVC_DID+=(ssh)
     rr_svc_do ssh "$RR_SVC_SSH" || return 1
   fi
   return 0
+}
+
+# rr_hold_traps: from the moment ssh or ufw is about to be restarted until the
+# hold (rr_services_hold) and its revert are over, a hangup, an interrupt or a
+# TERM must not end the run on a configuration nobody has logged in under:
+# each only sets a flag (RR_HOLD_HUP, RR_HOLD_SIG; the first INT/TERM is kept),
+# and the hold, seeing it, puts back what was restarted instead of waiting.
+# rr_run_traps puts the run's own handling back after the hold.
+rr_hold_traps() {
+  trap 'RR_HOLD_HUP=1' HUP
+  trap 'RR_HOLD_SIG=${RR_HOLD_SIG:-INT}' INT
+  trap 'RR_HOLD_SIG=${RR_HOLD_SIG:-TERM}' TERM
 }
 
 # rr_ssh_revert: put the etc/ssh files the etc phase changed back as they were
@@ -3836,54 +3866,66 @@ rr_ssh_recovery() {
 # configuration, keep this session open until the operator has proved, from
 # another terminal, that a NEW login works: not one that rides this session's
 # multiplexed connection (connect.sh, check.sh), which proves nothing. Only
-# the exact word "ok" ends the hold; anything else, EOF, or a hangup (the
-# session dropped: very likely the lockout itself) is "not ok". Then, when
-# ssh was restarted, /etc/ssh goes back on its pre-restore configuration
+# the exact word "ok" ends the hold; anything else, EOF, a hangup (the
+# session dropped: very likely the lockout itself), or a Ctrl-C or TERM
+# (rr_hold_traps catches all three from the restart on) is "not ok". Then,
+# when ssh was restarted, /etc/ssh goes back on its pre-restore configuration
 # (rr_ssh_revert); when only ufw was, ssh is left alone and the ufw recovery
 # is printed. Either way the phase is incomplete and the run goes on to its
-# normal end. A hangup during the hold is caught, not fatal, so the revert
-# still runs. The answer is read in 2-second slices: a trapped signal does
-# not end a read, and a terminal behind sudo's own pty need not report
-# end-of-file when the ssh session drops, so a hangup is noticed at the next
-# slice instead. From then on the terminal is gone, so the rest of the run's
-# output goes to a root-only log, $PRE_DIR/hold.log (named by the recovery
-# steps), and the run can still reach its end.
+# normal end. A signal caught during the steps skips the question. The
+# answer is read in 2-second slices: a trapped signal need not end a read,
+# and a terminal behind sudo's own pty need not report end-of-file when the
+# ssh session drops, so a caught signal is noticed at the next slice. After a
+# hangup the terminal is gone, so the rest of the run's output goes to a
+# root-only log, $PRE_DIR/hold.log (named by the recovery steps), and the run
+# can still reach its end; after an INT or TERM it stays on the terminal.
 rr_services_hold() {
-  local what ans="" rc ssh=0 why
+  local what ans="" rc ssh=0 asked=0 when="during the hold" why
   if [[ " ${RR_SVC_DID[*]} " == *" ssh "* ]]; then ssh=1; fi
-  what="$(printf '%s and ' "${RR_SVC_DID[@]}")"
-  echo "services: ${what% and } restarted on the restored configuration. Do NOT close this session."
-  echo "     Open a NEW login now from another terminal, with its own connection (./connect.sh"
-  echo "     and ./check.sh reuse this session's connection and prove nothing):"
-  echo "       ssh -o ControlMaster=no -o ControlPath=none <your ssh alias>"
-  RR_HOLD_HUP=0
-  trap 'RR_HOLD_HUP=1' HUP
-  if (( ssh == 1 )); then
-    printf 'services: type ok once that login works (anything else puts ssh back): '
+  if [[ $RR_HOLD_HUP -eq 1 || -n "$RR_HOLD_SIG" ]]; then
+    when="before the hold"
   else
-    printf 'services: type ok once that login works: '
+    asked=1
+    what="$(printf '%s and ' "${RR_SVC_DID[@]}")"
+    echo "services: ${what% and } restarted on the restored configuration. Do NOT close this session."
+    echo "     Open a NEW login now from another terminal, with its own connection (./connect.sh"
+    echo "     and ./check.sh reuse this session's connection and prove nothing):"
+    echo "       ssh -o ControlMaster=no -o ControlPath=none <your ssh alias>"
+    if (( ssh == 1 )); then
+      printf 'services: type ok once that login works (anything else puts ssh back): '
+    else
+      printf 'services: type ok once that login works: '
+    fi
+    while :; do
+      rc=0
+      IFS= read -r -t 2 ans || rc=$?
+      if (( rc == 0 )); then break; fi
+      # Over 128: the slice timed out (or a signal came). Anything else: end
+      # of input or an error.
+      if (( rc > 128 && RR_HOLD_HUP == 0 )) && [[ -z "$RR_HOLD_SIG" ]]; then continue; fi
+      ans=""
+      break
+    done
   fi
-  while :; do
-    rc=0
-    IFS= read -r -t 2 ans || rc=$?
-    if (( rc == 0 )); then break; fi
-    # Over 128: the slice timed out. Anything else: end of input or an error.
-    if (( rc > 128 && RR_HOLD_HUP == 0 )); then continue; fi
-    ans=""
-    break
-  done
   if (( RR_HOLD_HUP == 1 )); then
     rr_pre_dir 2> /dev/null || true
     exec >> "$PRE_DIR/hold.log" 2>&1
   fi
-  [[ -t 0 ]] || echo
-  if [[ "$ans" == ok && $RR_HOLD_HUP -eq 0 ]]; then
-    trap 'exit 129' HUP
+  if (( asked == 1 )) && [[ ! -t 0 ]]; then echo; fi
+  if [[ "$ans" == ok && $RR_HOLD_HUP -eq 0 && -z "$RR_HOLD_SIG" ]]; then
+    rr_run_traps
     echo "services: new login confirmed"
     return 0
   fi
+  # From here to the end of the revert a further Ctrl-C or TERM is ignored,
+  # not merely caught: a Ctrl-C reaches the whole foreground process group,
+  # and the commands the revert runs (cp, sshd, systemctl) inherit an ignored
+  # signal but not a trap, so none of them is cut short halfway.
+  trap '' INT TERM
   if (( RR_HOLD_HUP == 1 )); then
-    why="the session hung up during the hold"
+    why="the session hung up $when"
+  elif [[ -n "$RR_HOLD_SIG" ]]; then
+    why="interrupted ($RR_HOLD_SIG) $when"
   else
     why="no ok"
   fi
@@ -3908,7 +3950,7 @@ rr_services_hold() {
       RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh NOT put back"
     fi
   fi
-  trap 'exit 129' HUP
+  rr_run_traps
   return 0
 }
 
