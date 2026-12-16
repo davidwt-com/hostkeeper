@@ -942,36 +942,47 @@ t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "1" "hold, no copy: ssh not
 t_grep 'services: incomplete: .*new login not confirmed, ssh NOT put back' "$OUT" "hold, no copy: incomplete"
 
 # The session hangs up during the hold (the lockout itself, most likely):
-# caught, and ssh is put back all the same.
-new_env hold-hup --etc
-rules 22
-ssh0="$(tree_state "$R/etc/ssh")"
-ARC="$(fx_archive "$E/a" --etc)"
-rr "yes\n" "$ARC" etc
-ARC="$B/host/$FX_NAME"
-mkfifo "$E/fifo"
-exec 3<> "$E/fifo"
-printf 'yes\n' >&3
-set -m
-STUB_SYSTEMCTL_SINCE=$SINCE ROOT="$R" PATH="$BIN:$PATH" fakeroot -i "$E/fakeroot.state" -s "$E/fakeroot.state" -- \
-  bash -c 'echo $$ > "$0"; exec bash "$@"' "$E/pid" \
-  "$RUNNER" --root "$R" --backup-root "$B" "${RR_ARGS[@]}" "$ARC" services < "$E/fifo" > "$E/out" 2>&1 3>&- &
-bg=$!
-set +m
-for _ in $(seq 1 100); do grep -q 'type ok once' "$E/out" 2>/dev/null && break; sleep 0.1; done
-t_grep 'type ok once' "$E/out" "hold, hangup: the runner reached the hold"
-# A dropped session is a hangup signal and a terminal that is gone (reads
-# end): the signal, then the writer closed.
-kill -HUP "$(cat "$E/pid")" 2>/dev/null
-sleep 0.2
-exec 3>&-
-for _ in $(seq 1 100); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
-kill -KILL "$(cat "$E/pid")" 2>/dev/null
-wait "$bg"; RC=$?
-cat "$E/out" >> "$ALL"
-t_eq "$RC" "0" "hold, hangup: the run goes on to its end (exit 0, not 129)"
-t_grep 'hung up during the hold; putting ssh back' "$E/out" "hold, hangup: caught, ssh put back"
-t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "hold, hangup: /etc/ssh identical to before the restore"
+# caught, and ssh is put back all the same, with the rest of the run's output
+# in a root-only log as the terminal is gone. hup_test <name> <close>: send
+# the hangup; with <close> 1 the terminal then ends (the writer closes), with
+# 0 it never reports an end (sudo's own pty need not), so only the hold's
+# timed reads notice the hangup.
+hup_test() {
+  local name=$1 close=$2 bg log
+  new_env "$name" --etc
+  rules 22
+  ssh0="$(tree_state "$R/etc/ssh")"
+  ARC="$(fx_archive "$E/a" --etc)"
+  rr "yes\n" "$ARC" etc
+  ARC="$B/host/$FX_NAME"
+  mkfifo "$E/fifo"
+  exec 3<> "$E/fifo"
+  printf 'yes\n' >&3
+  set -m
+  STUB_SYSTEMCTL_SINCE=$SINCE ROOT="$R" PATH="$BIN:$PATH" fakeroot -i "$E/fakeroot.state" -s "$E/fakeroot.state" -- \
+    bash -c 'echo $$ > "$0"; exec bash "$@"' "$E/pid" \
+    "$RUNNER" --root "$R" --backup-root "$B" "${RR_ARGS[@]}" "$ARC" services < "$E/fifo" > "$E/out" 2>&1 3>&- &
+  bg=$!
+  set +m
+  for _ in $(seq 1 100); do grep -q 'type ok once' "$E/out" 2>/dev/null && break; sleep 0.1; done
+  t_grep 'type ok once' "$E/out" "$name: the runner reached the hold"
+  kill -HUP "$(cat "$E/pid")" 2>/dev/null
+  if [[ $close == 1 ]]; then sleep 0.2; exec 3>&-; fi
+  # Bounded: the hold notices within one 2-second slice.
+  for _ in $(seq 1 100); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
+  kill -KILL "$(cat "$E/pid")" 2>/dev/null
+  wait "$bg"; RC=$?
+  if [[ $close == 0 ]]; then exec 3>&-; fi
+  log="$(ls "$B"/pre-restore/*/hold.log 2>/dev/null | tail -1)"
+  cat "$E/out" ${log:+"$log"} >> "$ALL"
+  t_eq "$RC" "0" "$name: the run goes on to its end (exit 0, not 129 or killed)"
+  t_grep 'hung up during the hold; putting ssh back' "${log:-/dev/null}" "$name: caught, ssh put back (in hold.log)"
+  t_grep 'restore run finished' "${log:-/dev/null}" "$name: the rest of the run is in hold.log"
+  t_eq "$(fr_stat '%a' "$log" 2>/dev/null)" "600" "$name: hold.log is root-only (0600)"
+  t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "$name: /etc/ssh identical to before the restore"
+}
+hup_test hold-hup 1
+hup_test hold-hup-open 0
 
 # --- a unit that does not come up fails the check; a missing one is listed -------------
 

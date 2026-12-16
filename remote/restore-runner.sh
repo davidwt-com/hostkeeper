@@ -3768,6 +3768,9 @@ rr_ssh_revert() {
 # console, or a login still open) when the runner could not put ssh back.
 rr_ssh_recovery() {
   echo "services: recovery, by hand (from the provider's console, or a login still open):"
+  if (( RR_HOLD_HUP == 1 )); then
+    echo "     - what this run did after the session hung up: $PRE_DIR/hold.log"
+  fi
   echo "     - compare /etc/ssh with the copies under $BACKUP_ROOT/pre-restore/*/etc/etc/ssh/"
   echo "       and put back what refuses your login"
   echo "     - see how sshd treats your login: sshd -T -C user=<you>,host=<your address>,addr=<your address>"
@@ -3787,9 +3790,14 @@ rr_ssh_recovery() {
 # session dropped: very likely the lockout itself) puts /etc/ssh back on its
 # pre-restore configuration (rr_ssh_revert) and leaves the phase incomplete;
 # the run then goes on to its normal end. A hangup during the hold is caught,
-# not fatal, so the revert still runs.
+# not fatal, so the revert still runs. The answer is read in 2-second slices:
+# a trapped signal does not end a read, and a terminal behind sudo's own pty
+# need not report end-of-file when the ssh session drops, so a hangup is
+# noticed at the next slice instead. From then on the terminal is gone, so
+# the rest of the run's output goes to a root-only log, $PRE_DIR/hold.log
+# (named by the recovery steps), and the run can still reach its end.
 rr_services_hold() {
-  local what ans=""
+  local what ans="" rc
   what="$(printf '%s and ' "${RR_SVC_DID[@]}")"
   echo "services: ${what% and } restarted on the restored configuration. Do NOT close this session."
   echo "     Open a NEW login now from another terminal, with its own connection (./connect.sh"
@@ -3798,7 +3806,19 @@ rr_services_hold() {
   RR_HOLD_HUP=0
   trap 'RR_HOLD_HUP=1' HUP
   printf 'services: type ok once that login works (anything else puts ssh back): '
-  IFS= read -r ans || true
+  while :; do
+    rc=0
+    IFS= read -r -t 2 ans || rc=$?
+    if (( rc == 0 )); then break; fi
+    # Over 128: the slice timed out. Anything else: end of input or an error.
+    if (( rc > 128 && RR_HOLD_HUP == 0 )); then continue; fi
+    ans=""
+    break
+  done
+  if (( RR_HOLD_HUP == 1 )); then
+    mkdir -p -- "$PRE_DIR" 2> /dev/null || true
+    exec >> "$PRE_DIR/hold.log" 2>&1
+  fi
   [[ -t 0 ]] || echo
   if [[ "$ans" == ok && $RR_HOLD_HUP -eq 0 ]]; then
     trap 'exit 129' HUP
