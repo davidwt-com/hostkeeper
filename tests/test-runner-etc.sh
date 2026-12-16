@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# Tests for the etc phase of remote/restore-runner.sh: the allowlist, the
+# never-restore paths, the staged (pre-write) and post-write checks with
+# rollback, unpackaged systemd units, the docker restart, cross-release mode
+# and the SSH reminder. Same harness as test-runner-core.sh: fakeroot, --root
+# and --backup-root in a temp dir, stubs first on PATH, answers on stdin.
+# Every run names its phase explicitly.
+
+set -uo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck source=tests/lib.sh
+source tests/lib.sh
+# shellcheck source=tests/fixture.sh
+source tests/fixture.sh
+# shellcheck source=tests/stubs.sh
+source tests/stubs.sh
+
+RUNNER="$PWD/remote/restore-runner.sh"
+BIN="$T_TMP/bin"
+STATE="$T_TMP/state"
+CALLS="$STATE/calls.log"
+stubs_install "$BIN" "$STATE"
+ALL="$T_TMP/all-output.txt"   # every run's stdout+stderr, for the leak check
+: > "$ALL"
+STEM="${FX_NAME%.tar.gz}"
+N=0
+
+# new_env <name> [fx_root flags]: fresh target root R and backup root B.
+new_env() {
+  local name=$1; shift
+  E="$T_TMP/$name"
+  R="$E/root"
+  B="$E/broot"
+  fx_root "$R" --etc "$@"
+}
+
+# rr <answers> <runner args...>: run the runner as (fake) root with a fresh
+# calls.log. STUB_* settings come from the caller's environment. Sets RC, OUT.
+# Each env keeps one saved fakeroot state across its runs: on disk fakeroot
+# keeps files user-writable (a 0440 file shows as 0640), so only the saved
+# state shows the modes the runner set, to a later run or to fr_stat.
+rr() {
+  local answers=$1 frs="$E/fakeroot.state"
+  local -a fri=()
+  shift
+  N=$((N + 1))
+  OUT="$T_TMP/out.$N.txt"
+  : > "$CALLS"
+  if [[ -f "$frs" ]]; then fri=(-i "$frs"); fi
+  printf '%b' "$answers" \
+    | ROOT="$R" PATH="$BIN:$PATH" fakeroot "${fri[@]}" -s "$frs" -- \
+        bash "$RUNNER" --root "$R" --backup-root "$B" "$@" > "$OUT" 2>&1
+  RC=$?
+  cat "$OUT" >> "$ALL"
+}
+
+# fr_stat <format> <path>: stat as the env's fakeroot session sees it.
+fr_stat() { fakeroot -i "$E/fakeroot.state" -- stat -c "$1" "$2"; }
+
+# tree_state <dir>: every entry's path, type, mode, size, mtime and link
+# target, plus a checksum of every regular file.
+tree_state() {
+  (
+    cd "$1" || exit 1
+    find . -printf '%P|%y|%m|%s|%T@|%l\n' | LC_ALL=C sort
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+  )
+}
+
+# section <header> <file>: the indented lines that follow <header> in <file>.
+section() {
+  awk -v h="$1" 'index($0, h) { on = 1; next } on && /^    / { print; next } on { exit }' "$2"
+}
+
+never_state() { (cd "$R" && sha256sum "${FX_ETC_NEVER[@]}"); }
+
+# --- rr_is_pkg_owned: exact matches only --------------------------------------
+
+printf '%s\n' /etc/fail2ban/jail.d/a.local '/etc/x[1].conf' /etc/fail2ban > "$T_TMP/owned.txt"
+owned() {
+  (
+    export PATH="$BIN:$PATH" STUB_OWNED="$T_TMP/owned.txt"
+    source "$RUNNER"
+    if rr_is_pkg_owned "$1"; then echo owned; else echo free; fi
+  )
+}
+# dpkg-query -S takes its argument as a pattern: these glob-match an owned
+# file, but are not themselves owned.
+t_eq "$(owned '/etc/fail2ban/jail.d/[ab].local')" "free" "pkg-owned: a [..] name matching another file is not owned"
+t_eq "$(owned '/etc/fail2ban/jail.d/*')" "free" "pkg-owned: a * name matching other files is not owned"
+t_eq "$(owned '/etc/fail2ban/jail.d/?.local')" "free" "pkg-owned: a ? name matching another file is not owned"
+t_eq "$(owned '/etc/x[1].conf')" "owned" "pkg-owned: an owned name holding [ ] is owned"
+t_eq "$(owned /etc/fail2ban/jail.d/a.local)" "owned" "pkg-owned: an owned file is owned"
+t_eq "$(owned /etc/fail2ban/jail.d)" "free" "pkg-owned: a directory holding owned files is not itself owned"
+got="$(
+  export PATH="$BIN:$PATH" STUB_OWNED="$T_TMP/owned.txt" STUB_OWNED_MULTI=1
+  source "$RUNNER"
+  if rr_is_pkg_owned /etc/fail2ban/jail.d/a.local; then echo -n owned; fi
+  if ! rr_is_pkg_owned /etc/fail2ban/jail.d/b.local; then echo -n ,free; fi
+)"
+t_eq "$got" "owned,free" "pkg-owned: 'a, b: <path>' output (several packages) read"
+
+# --- a phase without a _list hook has an empty list ----------------------------
+
+got="$(
+  source "$RUNNER"
+  E="$T_TMP/nolist"; mkdir -p "$E/stage/.work" "$E/root"
+  STAGE="$E/stage" WORK="$E/stage/.work" ROOT="$E/root" PRE_DIR="$E/pre"
+  rr_run_phase nolist 2>&1
+)"
+t_eq "$got" "nolist: already done" "a phase with no _list hook: empty list, already done"
+
+# --- normal mode, yes -----------------------------------------------------------
+
+new_env normal
+printf '/etc/systemd/system/bar.service\n' > "$E/owned.txt"
+never_before="$(never_state)"
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_OWNED="$E/owned.txt" rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "etc: exit 0"
+t_grep 'etc: check ok' "$OUT" "etc: check passes"
+PRE="$(ls -d "$B"/pre-restore/*/ 2>/dev/null | tail -1)"
+
+t_eq "$(never_state)" "$never_before" "never-restore paths byte-identical"
+diffs="$(section 'differs, not restored:' "$OUT")"
+for p in "${FX_ETC_NEVER[@]}"; do
+  t_eq "$(grep -c -x "    $p" <<< "$diffs")" "1" "differs, not restored: lists $p"
+done
+t_eq "$(grep -c -v -E '^    etc/[^ ]+$' <<< "$diffs")" "0" "differs, not restored: paths only"
+t_eq "$(grep -c -x '    etc/ssh/sshd_config' <<< "$diffs")" "0" "differs, not restored: restored paths not listed"
+
+t_grep 'archive' "$R/etc/ssh/sshd_config" "restored: sshd_config"
+t_file "$R/etc/ssh/sshd_config.d/x.conf" "restored: sshd_config.d/x.conf"
+t_grep 'ARCHIVE HOST PRIVATE KEY' "$R/etc/ssh/ssh_host_ed25519_key" "restored: ssh host key"
+t_eq "$(fr_stat %a "$R/etc/ssh/ssh_host_ed25519_key")" "600" "restored: ssh host key mode 600"
+t_file "$R/etc/ufw/user.rules" "restored: ufw/user.rules"
+t_file "$R/etc/fail2ban/jail.local" "restored: fail2ban/jail.local"
+t_grep 'archive release' "$R/etc/fail2ban/jail.conf" "normal mode: package-owned jail.conf restored too"
+t_file "$R/etc/sudoers.d/90-test" "restored: sudoers.d/90-test"
+t_eq "$(fr_stat %a "$R/etc/sudoers.d/90-test")" "440" "restored: sudoers.d/90-test mode 440"
+t_file "$R/etc/sudoers.d/README" "host-only sudoers.d file survives"
+t_grep 'FRESH HOST PRIVATE KEY' "${PRE}etc/etc/ssh/ssh_host_ed25519_key" "overwritten host key kept in PRE_DIR/etc/"
+
+t_grep '^sshd -t -f .*/etc/ssh/sshd_config$' "$CALLS" "pre-write: sshd -t -f on the staged sshd_config"
+t_grep '^visudo -cf .*/etc/sudoers.d/90-test$' "$CALLS" "pre-write: visudo -cf on the staged sudoers.d file"
+t_nogrep "^visudo -cf $R/" "$CALLS" "pre-write: checks the staged copy, not the target"
+t_grep '^sshd -t$' "$CALLS" "post-write: sshd -t"
+t_grep '^visudo -c$' "$CALLS" "post-write: visudo -c"
+
+t_file "$R/etc/systemd/system/foo.service" "unit: unpackaged foo.service restored"
+t_grep '^systemctl daemon-reload$' "$CALLS" "unit: systemctl daemon-reload"
+t_grep '^systemctl enable foo.service$' "$CALLS" "unit: systemctl enable foo.service"
+t_nofile "$R/etc/systemd/system/bar.service" "unit: package-owned bar.service not restored"
+t_nogrep 'enable bar.service' "$CALLS" "unit: package-owned bar.service not enabled"
+t_nofile "$R/etc/systemd/system/sshd.service" "unit: alias link is not a unit, not restored"
+t_nofile "$R/etc/systemd/system/multi-user.target.wants" "unit: .wants links not copied (enable makes them)"
+
+t_grep '^systemctl restart docker$' "$CALLS" "docker: daemon.json changed, docker restarted"
+t_file "$R/etc/docker/daemon.json" "docker: daemon.json restored"
+
+t_grep 'open a second session' "$OUT" "ssh: second-session reminder"
+t_grep '^ *ssh-keygen -R <host>$' "$OUT" "ssh: known_hosts instruction printed"
+t_nogrep '^ssh-keygen' "$CALLS" "ssh: ssh-keygen never run"
+
+# Again: nothing left to change.
+ARC="$(fx_archive "$E/a2" --etc)"
+STUB_OWNED="$E/owned.txt" rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "etc again: exit 0"
+t_grep 'etc: already done' "$OUT" "etc again: already done"
+t_nogrep 'apply this phase' "$OUT" "etc again: no prompt"
+
+# --- daemon.json unchanged: no docker restart -------------------------------------
+
+new_env samedocker
+_fx_file "$R/etc/docker/daemon.json" 644 "$FX_ETC_DAEMON_JSON"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "same daemon.json: exit 0"
+t_grep 'etc: check ok' "$OUT" "same daemon.json: phase applied"
+t_nogrep 'restart docker' "$CALLS" "same daemon.json: docker not restarted"
+
+# --- staged-file check fails: nothing written -------------------------------------
+
+new_env precheck
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SUDOCHK_PRE_RC=1 rr "yes\n" "$ARC" etc
+t_eq "$RC" "2" "staged check fails: exit 2"
+t_grep 'visudo -cf' "$OUT" "staged check fails: says which check"
+t_eq "$(tree_state "$R")" "$before" "staged check fails: target unchanged"
+t_eq "$(ls -d "$B"/pre-restore/*/etc 2>/dev/null | wc -l)" "0" "staged check fails: nothing written (no PRE_DIR/etc/)"
+t_nogrep '^sshd -t$' "$CALLS" "staged check fails: no post-write check"
+t_nofile "$B/restore/$STEM" "staged check fails: staging tree removed"
+
+new_env precheck-sshd
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SSHD_PRE_RC=1 rr "yes\n" "$ARC" etc
+t_eq "$RC" "2" "staged sshd_config fails: exit 2"
+t_eq "$(tree_state "$R")" "$before" "staged sshd_config fails: target unchanged"
+
+# --- post-write check fails: rolled back ------------------------------------------
+
+new_env postcheck
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SSHD_POST_RC=1 rr "yes\n" "$ARC" etc
+PRE="$(ls -d "$B"/pre-restore/*/ 2>/dev/null | tail -1)"
+t_eq "$RC" "2" "post-write check fails: exit 2"
+t_grep 'etc/ssh/sshd_config' "${PRE}etc.log" "post-write check fails: the apply really happened"
+t_grep 'sshd -t' "$OUT" "post-write check fails: says which check"
+t_grep 'rolled back' "$OUT" "post-write check fails: says so"
+t_eq "$(tree_state "$R")" "$before" "post-write check fails: target identical to before the phase"
+t_nogrep '^systemctl' "$CALLS" "post-write check fails: no unit or docker actions"
+
+new_env postcheck-sudo
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SUDOCHK_POST_RC=1 rr "yes\n" "$ARC" etc
+t_eq "$RC" "2" "post-write sudo rules check fails: exit 2"
+t_eq "$(tree_state "$R")" "$before" "post-write sudo rules check fails: target identical"
+
+# --- a post-apply step fails: rolled back, services brought back in line -----------
+
+new_env after
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SYSTEMCTL_LINKS=1 STUB_SYSTEMCTL_FAIL="restart docker" rr "yes\n" "$ARC" etc
+t_eq "$RC" "2" "docker restart fails: exit 2"
+t_grep '^systemctl enable foo.service$' "$CALLS" "docker restart fails: the unit had been enabled"
+t_grep 'restart docker' "$OUT" "docker restart fails: says which step"
+t_grep 'rolled back' "$OUT" "docker restart fails: rolled back"
+t_eq "$(tree_state "$R")" "$before" "docker restart fails: target identical (enable links removed too)"
+t_eq "$(grep -c '^systemctl restart docker$' "$CALLS")" "2" "docker restart fails: docker restarted again on the old daemon.json"
+t_eq "$(tail -2 "$CALLS" | head -1)" "systemctl daemon-reload" "docker restart fails: daemon-reload after the rollback"
+t_nogrep 'open a second session' "$OUT" "docker restart fails: no success reminder"
+
+# --- cross-release mode -------------------------------------------------------------
+
+new_env cross --codename forky
+printf '%s\n' /etc/fail2ban/jail.conf /etc/ufw/user.rules > "$E/owned.txt"
+# Same bytes as the archive's copy, different mode (archive 640): a package
+# file must not even be re-moded in cross mode.
+_fx_file "$R/etc/ufw/user.rules" 644 '-A ufw-user-input -p tcp --dport 22 -j ACCEPT'
+ARC="$(fx_archive "$E/a" --etc --codename trixie)"
+STUB_OWNED="$E/owned.txt" rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "cross: exit 0"
+t_grep '^mode: cross;' "$OUT" "cross: cross mode"
+t_grep 'new release' "$R/etc/fail2ban/jail.conf" "cross: package-owned jail.conf unchanged"
+t_file "$R/etc/fail2ban/jail.local" "cross: operator's jail.local restored"
+t_grep 'archive' "$R/etc/ssh/sshd_config" "cross: unowned sshd_config restored"
+t_eq "$(fr_stat %a "$R/etc/ufw/user.rules")" "644" "cross: same-content package file keeps its mode"
+review="$(section 'review by hand:' "$OUT")"
+t_eq "$review" "    etc/fail2ban/jail.conf
+    etc/ufw/user.rules" "cross: package-owned paths that differ (paths only) under review by hand"
+t_eq "$(section 'differs, not restored:' "$OUT" | grep -c -x '    etc/fail2ban/jail.conf')" "0" \
+  "cross: a review path is not listed twice"
+t_grep '^sshd -t$' "$CALLS" "cross: post-write checks still run"
+
+# --- no content leaks ------------------------------------------------------------
+
+t_nogrep "$FX_SENTINEL" "$ALL" "no run printed file contents"
+t_nogrep 'PRIVATE KEY' "$ALL" "no run printed a host key"
+
+t_done

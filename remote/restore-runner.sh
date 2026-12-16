@@ -17,7 +17,9 @@
 #
 # Exit codes: 0 finished; 1 refused before any write (bad arguments, not root,
 # bad archive, other distribution, no os-release); 2 a phase failed its check
-# (or its apply) and was rolled back; 130 interrupted (129 on hangup, 143 on
+# (or its apply, or a post-apply step such as a service restart) and was
+# rolled back, or its staged files failed their check and nothing was
+# written; 130 interrupted (129 on hangup, 143 on
 # TERM). The staging tree is removed on every one of these.
 #
 # --root exists for the tests (every path is written under it); the local
@@ -28,13 +30,19 @@
 # restores files from the staging tree calls `rr_run_phase <name>`, which uses
 # these hooks when they are defined:
 #
-#   rr_<name>_list      required: print NUL-separated paths relative to $STAGE
+#   rr_<name>_list      print NUL-separated paths relative to $STAGE (none
+#                       defined = an empty list, for phases with no rsync work)
 #   rr_<name>_preview   extra preview lines; add their count to PREVIEW_COUNT
 #   rr_<name>_precheck  validate staged files; nonzero = exit 2, nothing written
 #   rr_<name>_apply     extra writes after the rsync apply; must record what it
 #                       overwrites/creates in $PRE_DIR so rr_rollback undoes it
 #   rr_<name>_check     the done check; nonzero = rollback + exit 2
-#   rr_<name>_after     post-apply actions, run only once the check passed
+#   rr_<name>_after     post-apply actions, run only once the check passed;
+#                       nonzero = rollback + exit 2, like a failed check (so
+#                       it too must record in $PRE_DIR anything it creates)
+#   rr_<name>_rolledback  runs after a rollback, to bring running services
+#                       back in line with the restored files (a reload, a
+#                       restart); a failure here is reported, the exit stays 2
 #
 # Hooks are called as conditions, so errexit does not apply inside them: they
 # must return nonzero themselves on failure. The current list is in $RR_LIST.
@@ -479,7 +487,8 @@ rr_rollback() {
 rr_run_phase() {
   local phase=$1 rc=0
   RR_LIST="$WORK/$phase.list0"
-  if ! "rr_${phase}_list" > "$RR_LIST"; then
+  : > "$RR_LIST"
+  if rr_has_hook "$phase" list && ! "rr_${phase}_list" > "$RR_LIST"; then
     echo "$phase: could not list the archive's paths; nothing written" >&2
     exit 2
   fi
@@ -523,21 +532,27 @@ rr_run_phase() {
       rc=2
     fi
   fi
+  if (( rc == 0 )); then
+    echo "$phase: check ok"
+    # A failed post-apply step (a service that will not restart on the
+    # restored config) counts as a failed check: the files go back too.
+    if rr_has_hook "$phase" after && ! "rr_${phase}_after"; then rc=3; fi
+  fi
   if (( rc != 0 )); then
-    if (( rc == 1 )); then echo "$phase: apply FAILED; rolling back" >&2
-    else echo "$phase: check FAILED; rolling back" >&2; fi
+    case $rc in
+      1) echo "$phase: apply FAILED; rolling back" >&2 ;;
+      2) echo "$phase: check FAILED; rolling back" >&2 ;;
+      *) echo "$phase: a post-apply step FAILED; rolling back" >&2 ;;
+    esac
     if rr_rollback "$phase"; then
       echo "$phase: rolled back; the target is as it was before this phase" >&2
     else
       echo "$phase: rollback INCOMPLETE; compare by hand against $PRE_DIR/$phase/" >&2
     fi
+    if rr_has_hook "$phase" rolledback && ! "rr_${phase}_rolledback"; then
+      echo "$phase: services may not match the rolled-back files; check them by hand" >&2
+    fi
     echo "stopping: later phases were not offered" >&2
-    exit 2
-  fi
-  echo "$phase: check ok"
-
-  if rr_has_hook "$phase" after && ! "rr_${phase}_after"; then
-    echo "$phase: a post-apply step failed (the files stay applied); stopping" >&2
     exit 2
   fi
   echo "$phase: done (overwritten files kept under $PRE_DIR/$phase/)"
@@ -546,10 +561,54 @@ rr_run_phase() {
 # rr_is_pkg_owned <host-abs-path>: 0 when the HOST's dpkg database lists the
 # path as a package's file or conffile. The path has no ROOT prefix: it is
 # what dpkg knows it as. Files the operator created are not package-owned.
+#
+# dpkg-query -S takes a pattern, not a path: a name holding * ? [ or \ is a
+# glob that can match other files. So those characters are escaped (which
+# still makes dpkg glob, but only the name itself can match), and the answer
+# counts only when an output line names exactly this path, as
+# "<pkg>[, <pkg>...]: <path>" ("diversion by ..." lines are not ownership).
+# The Conffiles listing is read once per run (cached in $WORK) and matched
+# exactly too: " <path> <md5>[ obsolete|remove-on-upgrade]".
 rr_is_pkg_owned() {
-  if dpkg-query -S "$1" > /dev/null 2>&1; then return 0; fi
-  dpkg-query -W -f='${Conffiles}\n' 2> /dev/null \
-    | RR_P="$1" awk '$1 == ENVIRON["RR_P"] { found = 1 } END { exit !found }'
+  local p=$1 pat out cf
+  pat=${p//\\/\\\\}
+  pat=${pat//\*/\\*}
+  pat=${pat//\?/\\?}
+  pat=${pat//\[/\\[}
+  out="$(dpkg-query -S "$pat" 2> /dev/null)" || true
+  if [[ -n "$out" ]] && RR_P="$p" awk '
+      {
+        p = ENVIRON["RR_P"]; n = length($0) - length(p) - 2
+        if (n > 0 && substr($0, n + 1) == ": " p) {
+          pkgs = substr($0, 1, n)
+          if (pkgs !~ /^diversion by / && pkgs ~ /^[^ ,]+(, [^ ,]+)*$/) found = 1
+        }
+      }
+      END { exit !found }' <<< "$out"; then
+    return 0
+  fi
+  if [[ -n "$WORK" && -d "$WORK" ]]; then
+    cf="$WORK/conffiles"
+    if [[ ! -f "$cf" ]]; then dpkg-query -W -f='${Conffiles}\n' > "$cf" 2> /dev/null || true; fi
+    rr_conffile_match "$p" < "$cf"
+  else
+    { dpkg-query -W -f='${Conffiles}\n' 2> /dev/null || true; } | rr_conffile_match "$p"
+  fi
+}
+
+# rr_conffile_match <path> < Conffiles listing: 0 when a line is exactly that
+# path followed by its md5 (or "newconffile") and only known flags.
+rr_conffile_match() {
+  RR_P="$1" awk '
+    {
+      p = ENVIRON["RR_P"]; l = $0; sub(/^ /, "", l)
+      if (substr(l, 1, length(p) + 1) != p " ") next
+      k = split(substr(l, length(p) + 2), t, " ")
+      if (!(length(t[1]) == 32 && t[1] ~ /^[0-9a-f]+$/) && t[1] != "newconffile") next
+      for (i = 2; i <= k; i++) if (t[i] != "obsolete" && t[i] != "remove-on-upgrade") next
+      found = 1
+    }
+    END { exit !found }'
 }
 
 # --- lists -------------------------------------------------------------------
@@ -819,6 +878,294 @@ rr_phase_root() { rr_run_phase root; }
 
 rr_cron_list() { rr_find_list var/spool/cron; }
 rr_phase_cron() { rr_run_phase cron; }
+
+# --- etc ---------------------------------------------------------------------
+
+# The spec's /etc allowlist, relative to etc/. A trailing "/" means the
+# directory and everything in it. Nothing else under /etc is ever written by
+# this phase: fstab, network/, hostname, hosts, machine-id, passwd and the
+# rest of the never-restore list are simply not on it (and show up under
+# "differs, not restored" instead).
+RR_ETC_ALLOW=(
+  ssh/sshd_config ssh/sshd_config.d/ 'ssh/ssh_host_*'
+  sudoers.d/
+  ufw/ default/ufw
+  fail2ban/
+  docker/daemon.json
+  cron.d/ crontab
+  aliases msmtprc postfix/ logwatch/ mailname
+  apt/apt.conf.d/50unattended-upgrades apt/apt.conf.d/20auto-upgrades
+  logrotate.d/
+  'systemd/system/*.service' 'systemd/system/*.timer' 'systemd/system/*.d/'
+  sysctl.d/ security/limits.d/ modprobe.d/ apparmor.d/local/
+)
+RR_ETC_REVIEW=()     # package-owned paths that differ: not copied, listed
+RR_ETC_UNITS=()      # units this phase enabled (the services phase restarts them)
+RR_ETC_RELOADED=0    # the after step ran daemon-reload
+RR_ETC_DOCKER=0      # the after step restarted docker
+
+# rr_etc_candidates: NUL list of every staged path the allowlist covers.
+# Directory entries must be real directories in the archive (a symlink there
+# would replace the host's directory). Units are regular files only: a
+# symlink named *.service is an alias or a mask left by enabling a packaged
+# unit, not an operator's unit, and dpkg does not list it.
+rr_etc_candidates() {
+  (
+    cd "$STAGE" || exit 1
+    shopt -s nullglob
+    for g in "${RR_ETC_ALLOW[@]}"; do
+      if [[ "$g" == */ ]]; then
+        for p in etc/${g%/}; do
+          if [[ -d "$p" && ! -L "$p" ]]; then find "$p" -print0; fi
+        done
+      else
+        for p in etc/$g; do
+          case "$p" in
+            etc/systemd/system/*) [[ -f "$p" && ! -L "$p" ]] || continue ;;
+            *) [[ -f "$p" || -L "$p" ]] || continue ;;
+          esac
+          printf '%s\0' "$p"
+        done
+      fi
+    done
+  )
+}
+
+# rr_etc_same <rel>: 0 when copying <rel> would change nothing that matters:
+# staging and target are both regular files with equal bytes, or both
+# symlinks to the same place, with the same mode and owner. (An mtime-only
+# difference does not count: rsync would touch the time, nothing else.)
+rr_etc_same() {
+  local s="$STAGE/$1" t="${ROOT%/}/$1"
+  if [[ -L "$s" || -L "$t" ]]; then
+    [[ -L "$s" && -L "$t" && "$(readlink -- "$s")" == "$(readlink -- "$t")" ]] || return 1
+  else
+    [[ -f "$s" && -f "$t" ]] && cmp -s -- "$s" "$t" || return 1
+  fi
+  [[ "$(stat -c '%a %u %g' -- "$s")" == "$(stat -c '%a %u %g' -- "$t")" ]]
+}
+
+# rr_etc_list: the allowlisted paths to restore.
+#   - Units under systemd/system/ are dropped when a package owns them on
+#     this host (in both modes; dpkg -S misses operator units).
+#   - Cross mode: any other allowlisted non-directory is dropped when it
+#     differs (content, mode or owner; see rr_etc_same) and a package owns it
+#     here. Ownership is asked only for paths that differ: copying an
+#     identical file changes nothing, and asking dpkg about every file of
+#     fail2ban/ would take minutes. Directories are never
+#     asked about (dpkg owns /etc/fail2ban itself; that must not drop it).
+#   - Dropped paths that differ go to RR_ETC_REVIEW, listed by the preview.
+#   - Each missing ancestor of a kept path (below etc/) is listed too: rsync
+#     creates a missing parent without itemizing it, so rollback could not
+#     remove it. Listed, it is logged as created, and gets the archive's
+#     mode. Parents that exist are never listed (their modes stay as they
+#     are), and neither is etc itself.
+rr_etc_list() {
+  local p a b="${ROOT%/}"
+  local -a keep=()
+  local -A seen=()
+  RR_ETC_REVIEW=()
+  while IFS= read -r -d '' p; do
+    if [[ -d "$STAGE/$p" && ! -L "$STAGE/$p" ]]; then
+      keep+=("$p")
+      continue
+    fi
+    if [[ "$p" == etc/systemd/system/* ]]; then
+      if rr_is_pkg_owned "/$p"; then
+        if ! rr_etc_same "$p"; then RR_ETC_REVIEW+=("$p"); fi
+        continue
+      fi
+    elif [[ "$MODE" == cross ]] && ! rr_etc_same "$p" && rr_is_pkg_owned "/$p"; then
+      RR_ETC_REVIEW+=("$p")
+      continue
+    fi
+    keep+=("$p")
+  done < <(rr_etc_candidates | LC_ALL=C sort -zu)
+
+  for p in "${keep[@]}"; do
+    seen[$p]=1
+    a="${p%/*}"
+    while [[ "$a" == etc/* ]]; do
+      if [[ -z "${seen[$a]:-}" && ! -e "$b/$a" && ! -L "$b/$a" && -d "$STAGE/$a" && ! -L "$STAGE/$a" ]]; then
+        seen[$a]=1
+      fi
+      a="${a%/*}"
+    done
+  done
+  [[ ${#seen[@]} -gt 0 ]] || return 0
+  printf '%s\0' "${!seen[@]}" | LC_ALL=C sort -z
+}
+
+# rr_etc_preview: after the itemized changes, two path lists that are not
+# changes (not counted): package-owned files left for review by hand, and
+# every other staged /etc path that differs from the host and is not
+# restored. Paths only; rsync escapes odd names, and so does rr_log_name.
+rr_etc_preview() {
+  local p excl all rest
+  if [[ ${#RR_ETC_REVIEW[@]} -gt 0 ]]; then
+    echo "  review by hand: package-owned on this host and different in the archive; not copied"
+    for p in "${RR_ETC_REVIEW[@]}"; do echo "    $(rr_log_name "$p")"; done
+  fi
+  [[ -d "$STAGE/etc" && ! -L "$STAGE/etc" ]] || return 0
+  excl="$(mktemp "$WORK/etc.excl.XXXXXX")" || return 1
+  all="$(mktemp "$WORK/etc.all.XXXXXX")" || return 1
+  rest="$(mktemp "$WORK/etc.rest.XXXXXX")" || return 1
+  { cat -- "$RR_LIST"; if [[ ${#RR_ETC_REVIEW[@]} -gt 0 ]]; then printf '%s\0' "${RR_ETC_REVIEW[@]}"; fi; } \
+    | LC_ALL=C sort -zu > "$excl" || return 1
+  (cd "$STAGE" && find etc -print0) | LC_ALL=C sort -zu > "$all" || return 1
+  LC_ALL=C comm -z -23 -- "$all" "$excl" > "$rest" || return 1
+  [[ -s "$rest" ]] || return 0
+  rr_rsync -n --files-from="$rest" --out-format='%n' -- "$STAGE/" "${ROOT%/}/" > "$all" || return 1
+  [[ -s "$all" ]] || return 0
+  echo "  differs, not restored: (outside the etc allowlist; advise by hand)"
+  sed 's/^/    /' "$all"
+}
+
+# rr_etc_precheck: the staged files must pass the same checks the host
+# applies, before anything is written: visudo -cf on each staged sudoers.d
+# file and sshd -t -f on the staged sshd_config, when they are being
+# restored. The tools' own output can quote file lines, so it is not shown.
+rr_etc_precheck() {
+  local p ok=0
+  while IFS= read -r -d '' p; do
+    case "$p" in
+      etc/sudoers.d/*)
+        [[ -f "$STAGE/$p" && ! -L "$STAGE/$p" ]] || continue
+        if ! visudo -cf "$STAGE/$p" > /dev/null 2>&1; then
+          echo "etc: staged $(rr_log_name "$p") fails visudo -cf" >&2
+          ok=1
+        fi ;;
+      etc/ssh/sshd_config)
+        if ! sshd -t -f "$STAGE/$p" > /dev/null 2>&1; then
+          echo "etc: staged $p fails sshd -t -f" >&2
+          ok=1
+        fi ;;
+    esac
+  done < "$RR_LIST"
+  return $ok
+}
+
+# rr_etc_check: the live configuration as the host now has it.
+rr_etc_check() {
+  local ok=0
+  if ! sshd -t > /dev/null 2>&1; then echo "etc: check FAILED: sshd -t" >&2; ok=1; fi
+  if ! visudo -c > /dev/null 2>&1; then echo "etc: check FAILED: visudo -c" >&2; ok=1; fi
+  return $ok
+}
+
+# rr_etc_links: NUL records "<type><path>" for every entry under the target's
+# etc/systemd/system, to see what systemctl enable created.
+rr_etc_links() {
+  local d="${ROOT%/}/etc/systemd/system"
+  [[ -d "$d" ]] || return 0
+  find "$d" -mindepth 1 -printf '%y%P\0' | LC_ALL=C sort -z
+}
+
+# rr_etc_log_new <before-file>: log every entry systemctl enable created since
+# the snapshot as created, so rr_rollback removes it.
+rr_etc_log_new() {
+  local rec t p
+  while IFS= read -r -d '' rec; do
+    t="${rec:0:1}" p="etc/systemd/system/${rec:1}"
+    case "$t" in
+      d) printf 'cd+++++++++ %s/\n' "$(rr_log_name "$p")" ;;
+      l) printf 'cL+++++++++ %s\n' "$(rr_log_name "$p")" ;;
+      *) printf '>f+++++++++ %s\n' "$(rr_log_name "$p")" ;;
+    esac
+  done < <(LC_ALL=C comm -z -13 -- "$1" <(rr_etc_links)) >> "$PRE_DIR/etc.log"
+}
+
+# rr_etc_after: reload systemd if units were restored, enable the restored
+# units the archive had a *.wants/ link for, restart docker if daemon.json
+# changed, then remind the operator about SSH. "Changed" and "written" are
+# read from the apply log, not the preview. A failure makes the engine roll
+# the phase back (the links enable created are logged, so they go too).
+rr_etc_after() {
+  local log="$PRE_DIR/etc.log" p n u w snap rc=0
+  local -a units=() enable=()
+  RR_ETC_UNITS=() RR_ETC_RELOADED=0 RR_ETC_DOCKER=0
+  while IFS= read -r -d '' p; do
+    if [[ "$p" =~ ^etc/systemd/system/[^/]+\.(service|timer)$ ]]; then units+=("${p##*/}"); fi
+  done < "$RR_LIST"
+
+  if grep -q -E '^\S+ etc/systemd/system/' "$log" 2> /dev/null; then
+    RR_ETC_RELOADED=1
+    if ! systemctl daemon-reload; then
+      echo "etc: systemctl daemon-reload FAILED" >&2
+      return 1
+    fi
+  fi
+
+  # A wants link names the unit to enable: the unit itself, or an instance
+  # (name@inst.service) of a restored template (name@.service).
+  if [[ ${#units[@]} -gt 0 ]]; then
+    for w in "$STAGE"/etc/systemd/system/*.wants/*; do
+      [[ -e "$w" || -L "$w" ]] || continue
+      n="${w##*/}"
+      [[ "$n" =~ ^[A-Za-z0-9_:.\\@][A-Za-z0-9_:.\\@-]*\.(service|timer)$ ]] || continue
+      for u in "${units[@]}"; do
+        if [[ "$n" == "$u" || ( "$u" == *@.* && "$n" == "${u%%@*}@"?*".${u##*.}" ) ]]; then
+          if [[ " ${enable[*]} " != *" $n "* ]]; then enable+=("$n"); fi
+          break
+        fi
+      done
+    done
+  fi
+  if [[ ${#enable[@]} -gt 0 ]]; then
+    snap="$(mktemp "$WORK/etc.links.XXXXXX")" || return 1
+    rr_etc_links > "$snap"
+    for n in "${enable[@]}"; do
+      if systemctl enable "$n"; then
+        RR_ETC_UNITS+=("$n")
+      else
+        echo "etc: systemctl enable $n FAILED" >&2
+        rc=1
+        break
+      fi
+    done
+    rr_etc_log_new "$snap"
+    [[ $rc -eq 0 ]] || return 1
+    echo "etc: enabled ${RR_ETC_UNITS[*]}"
+  fi
+
+  # So that the projects phase creates volumes under the right data root.
+  if grep -q -x -E '>f\S* etc/docker/daemon\.json' "$log" 2> /dev/null; then
+    RR_ETC_DOCKER=1
+    if ! systemctl restart docker; then
+      echo "etc: systemctl restart docker FAILED with the restored daemon.json" >&2
+      return 1
+    fi
+    echo "etc: docker restarted (daemon.json changed)"
+  fi
+
+  if grep -q -E '^\S+ etc/ssh/' "$log" 2> /dev/null; then
+    echo "etc: files under /etc/ssh changed (sshd -t passed). Before closing this"
+    echo "     session, open a second session and log in with it."
+    if grep -q -E '^>f\S* etc/ssh/ssh_host_' "$log" 2> /dev/null; then
+      echo "etc: the old SSH host keys are back, so the known_hosts entry your"
+      echo "     workstation accepted for the fresh box no longer matches. Run this on"
+      echo "     your workstation (this runner never runs it):"
+      echo "    ssh-keygen -R <host>"
+    fi
+  fi
+  return 0
+}
+
+# rr_etc_rolledback: after a rollback, put running services back on the
+# restored files: reload systemd if the after step had, and restart docker
+# if it had restarted it on the archive's daemon.json.
+rr_etc_rolledback() {
+  local ok=0
+  if [[ $RR_ETC_RELOADED -eq 1 || ${#RR_ETC_UNITS[@]} -gt 0 ]]; then
+    systemctl daemon-reload || { echo "etc: systemctl daemon-reload FAILED after the rollback" >&2; ok=1; }
+  fi
+  if [[ $RR_ETC_DOCKER -eq 1 ]]; then
+    systemctl restart docker || { echo "etc: docker did not restart on the old daemon.json" >&2; ok=1; }
+  fi
+  return $ok
+}
+
+rr_phase_etc() { rr_run_phase etc; }
 
 # --- main --------------------------------------------------------------------
 

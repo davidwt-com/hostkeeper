@@ -25,9 +25,14 @@
 #                               an options block and suite C-updates
 #       A real Debian archive is --os-release-symlink --debian-version
 #       --debian-sources.
+#         --etc                 adds the /etc content the etc phase works on
+#                               (see _fx_etc_archive): allowlisted files,
+#                               never-restore files, systemd units with
+#                               .wants links, and an alias unit link
 #
-#   fx_root <dir> [--codename C]
-#       builds a target tree (the "fresh host") to restore into.
+#   fx_root <dir> [--codename C] [--etc]
+#       builds a target tree (the "fresh host") to restore into. --etc adds
+#       the host's side of the same /etc paths (see _fx_etc_root).
 #
 # Every fixture file's contents include FX_SENTINEL, so a test can prove that
 # no runner output ever carries file contents. Key bodies carry it too, so the
@@ -88,8 +93,76 @@ _fx_os_release() {
 # _fx_settle <dir>: pin every mtime so rebuilt trees compare equal.
 _fx_settle() { find "$1" -exec touch -h -d "$FX_MTIME" {} +; }
 
+# The never-restore paths the etc fixture holds on both sides, with different
+# contents: the etc phase must leave every one of them byte-identical.
+FX_ETC_NEVER=(etc/fstab etc/hostname etc/hosts etc/machine-id etc/network/interfaces
+              etc/passwd etc/default/grub)
+# The archive's daemon.json line (a test writes the same file on the host to
+# get "daemon.json unchanged").
+FX_ETC_DAEMON_JSON='{ "data-root": "/srv/docker" }'
+
+# _fx_etc_archive <src>: the archive side of /etc.
+_fx_etc_archive() {
+  local s=$1
+  # never restored
+  _fx_file "$s/etc/fstab" 644 'UUID=archive-disk / ext4 defaults 0 1'
+  _fx_file "$s/etc/hostname" 644 'oldbox'
+  _fx_file "$s/etc/hosts" 644 'oldbox localhost-alias'
+  _fx_file "$s/etc/machine-id" 444 'archive-machine-id'
+  _fx_file "$s/etc/network/interfaces" 644 'iface eth0 inet dhcp # archive'
+  printf 'root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:%s:/home/alice:/bin/bash\n' \
+    "$FX_SENTINEL" > "$s/etc/passwd"
+  chmod 644 "$s/etc/passwd"
+  _fx_file "$s/etc/default/grub" 644 'GRUB_CMDLINE_LINUX="archive"'
+  # allowlisted
+  _fx_file "$s/etc/ssh/sshd_config" 644 'Include /etc/ssh/sshd_config.d/*.conf # archive'
+  _fx_file "$s/etc/ssh/sshd_config.d/x.conf" 644 'PasswordAuthentication no'
+  _fx_file "$s/etc/ssh/ssh_host_ed25519_key" 600 'ARCHIVE HOST PRIVATE KEY'
+  _fx_file "$s/etc/ssh/ssh_host_ed25519_key.pub" 644 'ssh-ed25519 ARCHIVEHOSTKEY root@oldbox'
+  _fx_file "$s/etc/ufw/user.rules" 640 '-A ufw-user-input -p tcp --dport 22 -j ACCEPT'
+  _fx_file "$s/etc/fail2ban/jail.local" 644 '[sshd] enabled = true'
+  _fx_file "$s/etc/fail2ban/jail.conf" 644 'packaged jail.conf, archive release'
+  _fx_file "$s/etc/sudoers.d/90-test" 440 'alice ALL=(ALL) ALL'
+  chmod 750 "$s/etc/sudoers.d"
+  _fx_file "$s/etc/docker/daemon.json" 644 "$FX_ETC_DAEMON_JSON"
+  # foo.service: an operator unit, enabled. bar.service: enabled too, and
+  # package-owned when a test lists it in STUB_OWNED. sshd.service: an alias
+  # link that enabling a packaged unit leaves behind; not a unit file.
+  _fx_file "$s/etc/systemd/system/foo.service" 644 '[Service]
+ExecStart=/usr/local/sbin/foo'
+  _fx_file "$s/etc/systemd/system/bar.service" 644 '[Service]
+ExecStart=/usr/local/sbin/bar'
+  mkdir -p "$s/etc/systemd/system/multi-user.target.wants"
+  ln -s /etc/systemd/system/foo.service "$s/etc/systemd/system/multi-user.target.wants/foo.service"
+  ln -s /etc/systemd/system/bar.service "$s/etc/systemd/system/multi-user.target.wants/bar.service"
+  ln -s /lib/systemd/system/ssh.service "$s/etc/systemd/system/sshd.service"
+}
+
+# _fx_etc_root <dir>: the host's side: every never-restore file differs from
+# the archive; sshd_config, the host key and jail.conf differ; sudoers.d and
+# sshd_config.d exist (empty but for a README); ufw/ and docker/ are absent,
+# as on a fresh host where those packages come later.
+_fx_etc_root() {
+  local d=$1
+  _fx_file "$d/etc/fstab" 644 'UUID=fresh-disk / ext4 defaults 0 1'
+  _fx_file "$d/etc/hostname" 644 'freshbox'
+  _fx_file "$d/etc/hosts" 644 'freshbox localhost-alias'
+  _fx_file "$d/etc/machine-id" 444 'fresh-machine-id'
+  _fx_file "$d/etc/network/interfaces" 644 'iface ens3 inet dhcp # fresh'
+  printf 'root:x:0:0:root:/root:/bin/bash\n' > "$d/etc/passwd"
+  chmod 644 "$d/etc/passwd"
+  _fx_file "$d/etc/default/grub" 644 'GRUB_CMDLINE_LINUX="fresh"'
+  _fx_file "$d/etc/ssh/sshd_config" 644 'Include /etc/ssh/sshd_config.d/*.conf # fresh'
+  mkdir -p "$d/etc/ssh/sshd_config.d"
+  _fx_file "$d/etc/ssh/ssh_host_ed25519_key" 600 'FRESH HOST PRIVATE KEY'
+  _fx_file "$d/etc/fail2ban/jail.conf" 644 'packaged jail.conf, new release'
+  _fx_file "$d/etc/sudoers.d/README" 440 'readme'
+  chmod 750 "$d/etc/sudoers.d"
+  mkdir -p "$d/etc/systemd/system"
+}
+
 fx_archive() {
-  local dir=$1 id=debian codename=trixie osr=file usrlib=0 lsb=0 debver=0 debsrc=0 srclist=0
+  local dir=$1 id=debian codename=trixie osr=file usrlib=0 lsb=0 debver=0 debsrc=0 srclist=0 etc=0
   local src nest m
   local -a members=()
   shift
@@ -106,6 +179,7 @@ fx_archive() {
       --debian-sources-nospace) debsrc=2; shift ;;
       --debian-sources-nosuite) debsrc=3; shift ;;
       --sources-list) srclist=1; shift ;;
+      --etc) etc=1; shift ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -139,6 +213,8 @@ fx_archive() {
     printf '# %s\n# deb http://mirror.example/debian oldname main\ndeb [arch=amd64] http://mirror.example/debian %s-updates main\ndeb http://mirror.example/debian %s main\n' \
       "$FX_SENTINEL" "$codename" "$codename" > "$src/etc/apt/sources.list"
   fi
+
+  if [[ $etc -eq 1 ]]; then _fx_etc_archive "$src"; fi
 
   # sbin: one of each change kind against fx_root (changed, new, new dir,
   # newline-named new file, dir with a different mode, file with the same
@@ -198,11 +274,12 @@ fx_archive() {
 }
 
 fx_root() {
-  local dir=$1 codename=trixie
+  local dir=$1 codename=trixie etc=0
   shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --codename) codename=$2; shift 2 ;;
+      --etc) etc=1; shift ;;
       *) echo "fx_root: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -224,6 +301,7 @@ fx_root() {
 
   mkdir -p "$dir/root" "$dir/var/spool/cron/crontabs"
   chmod 700 "$dir/root"
+  if [[ $etc -eq 1 ]]; then _fx_etc_root "$dir"; fi
 
   _fx_settle "$dir"
 }

@@ -16,7 +16,19 @@
 #   STUB_SUDOCHK_PRE_RC   exit code of `visudo -cf <file>` (staged check), default 0
 #   STUB_SUDOCHK_POST_RC  exit code of `visudo -c` (post-write check), default 0
 #   STUB_OWNED            file of package-owned absolute paths, one per line,
-#                         for `dpkg-query -S` and `dpkg-query -W` (Conffiles)
+#                         for `dpkg-query -S` and `dpkg-query -W` (Conffiles).
+#                         `-S` matches its pattern the way dpkg does: a
+#                         pattern holding * ? [ or \ is a glob (so it can match
+#                         paths other than itself), one not starting with / is
+#                         a substring, any other is a literal path lookup
+#   STUB_OWNED_MULTI      when set, `dpkg-query -S` names two packages per
+#                         path ("stubpkg-a, stubpkg-b: <path>"), as dpkg does
+#                         for a path several packages share
+#   STUB_SYSTEMCTL_FAIL   `systemctl <args>` exits 1 when <args> equals this
+#                         string exactly (e.g. "restart docker")
+#   STUB_SYSTEMCTL_LINKS  when set, `systemctl enable <unit>` creates the
+#                         link $ROOT/etc/systemd/system/multi-user.target.wants/<unit>
+#                         as the real one would
 #   STUB_APT_FAIL_URL     `apt-get update` prints an E: line naming this URL and
 #                         exits 100
 #   STUB_INSTALLED        file of package names (or "name state" lines) that
@@ -74,7 +86,22 @@ case "$name" in
     case "${1:-}" in
       -S)
         p="${2:-}"; [[ "$p" == "--" ]] && p="${3:-}"
-        if in_owned "$p"; then echo "stubpkg: $p"; exit 0; fi
+        pkgs=stubpkg
+        if [[ -n "${STUB_OWNED_MULTI:-}" ]]; then pkgs="stubpkg-a, stubpkg-b"; fi
+        found=0
+        if [[ -n "${STUB_OWNED:-}" && -f "$STUB_OWNED" ]]; then
+          while IFS= read -r o; do
+            [[ -n "$o" ]] || continue
+            case "$p" in
+              *[*?[\\]*) [[ "$o" == $p ]] || continue ;;      # glob (bash's matches like fnmatch)
+              /*) [[ "$o" == "${p%/}" ]] || continue ;;      # literal lookup
+              *) [[ "$o" == *"$p"* ]] || continue ;;        # substring
+            esac
+            echo "$pkgs: $o"
+            found=1
+          done < "$STUB_OWNED"
+        fi
+        if [[ $found -eq 1 ]]; then exit 0; fi
         echo "dpkg-query: no path found matching pattern $p" >&2
         exit 1
         ;;
@@ -158,14 +185,25 @@ case "$name" in
     fi
     exit 0
     ;;
+  systemctl)
+    if [[ -n "${STUB_SYSTEMCTL_FAIL:-}" && "$*" == "$STUB_SYSTEMCTL_FAIL" ]]; then exit 1; fi
+    if [[ -n "${STUB_SYSTEMCTL_LINKS:-}" && "${1:-}" == "enable" ]]; then
+      r="$(safe_root)" || exit 1
+      mkdir -p "$r/etc/systemd/system/multi-user.target.wants"
+      ln -sfn "/etc/systemd/system/${*: -1}" "$r/etc/systemd/system/multi-user.target.wants/${*: -1}"
+    fi
+    exit 0
+    ;;
 esac
-# usermod, systemctl, ufw and anything else: record the call, succeed.
+# usermod, ufw and anything else: record the call, succeed.
 exit 0
 STUB
   } > "$bin/.hk-stub"
   chmod 755 "$bin/.hk-stub"
 
-  for n in apt-get apt-cache dpkg dpkg-query useradd usermod chpasswd systemctl sshd visudo docker ufw; do
+  # ssh-keygen is stubbed only so that a call to it would show in calls.log:
+  # the runner must print `ssh-keygen -R <host>` as an instruction, never run it.
+  for n in apt-get apt-cache dpkg dpkg-query useradd usermod chpasswd systemctl sshd visudo docker ufw ssh-keygen; do
     ln -sf .hk-stub "$bin/$n"
   done
 }
