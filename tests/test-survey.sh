@@ -173,6 +173,32 @@ bl="$(ls "$SVL"/archive/*/survey-baseline.txt 2>/dev/null | head -1)"
 t_grep '^os_pretty: Evil' "${bl:-/nonexistent}" "live, escapes: the baseline holds the fact"
 t_nogrep "$ESC" "${bl:-/nonexistent}" "live, escapes: the baseline holds no ESC byte"
 
+# --- digits are ASCII digits, whatever the locale ---------------------------------
+#
+# Under a UTF-8 locale [0-9] can also match other scripts' digits, which
+# bash arithmetic then rejects with an error (under set -e, the end of the
+# script, with no verdict). A value holding one (U+0663 here) differs.
+U0663=$'\xd9\xa3'
+sed -e "s/^pkg_count: .*/pkg_count: 5${U0663}0/" "$T_TMP/base.txt" > "$T_TMP/base-u.txt"
+sed -e 's/^machine_id_mtime: 1700000000/machine_id_mtime: 1700001000/' \
+    -e 's/^wrapper_present: yes/wrapper_present: no/' -e 's/^pkg_count: 500/pkg_count: 290/' \
+  "$T_TMP/base.txt" > "$T_TMP/cur-u.txt"
+for loc in C.UTF-8 en_US.UTF-8; do
+  RC=0
+  LC_ALL=$loc bash "$SURVEY" --compare "$T_TMP/base-u.txt" "$T_TMP/cur-u.txt" > "$T_TMP/out.txt" 2>&1 || RC=$?
+  offline_ok "non-ASCII digit, $loc, compare"
+  t_eq "$RC" "0" "non-ASCII digit, $loc, compare: exit 0"
+  t_grep '^verdict: PARTIAL$' "$T_TMP/out.txt" "non-ASCII digit, $loc, compare: PARTIAL"
+  t_nogrep 'invalid|syntax error|integer' "$T_TMP/out.txt" "non-ASCII digit, $loc, compare: no arithmetic error"
+  # Live mode (the canned-facts stub), the baseline holding the digit.
+  RC=0
+  LC_ALL=$loc STUB_FACTS="$T_TMP/cur-u.txt" bash "$SVL/restore-survey.sh" --against "$T_TMP/base-u.txt" \
+    > "$T_TMP/out.txt" 2>&1 || RC=$?
+  t_eq "$RC" "0" "non-ASCII digit, $loc, live: exit 0"
+  t_grep '^verdict: PARTIAL$' "$T_TMP/out.txt" "non-ASCII digit, $loc, live: a verdict (PARTIAL)"
+  t_nogrep 'invalid|syntax error|integer' "$T_TMP/out.txt" "non-ASCII digit, $loc, live: no arithmetic error"
+done
+
 # Remote collection body, run locally: tool probes must find binaries that
 # live only in an sbin dir (not in the ssh user's PATH).
 sed -n "/<<'REMOTE'/,/^REMOTE\$/p" "$SURVEY" | sed '1d;$d' > "$T_TMP/body.sh"
