@@ -957,12 +957,14 @@ rr_apt_uris() {
 }
 
 # rr_apt_distro_source <rel>: 0 for a sources.list.d file that is the
-# distribution's own: debian.sources, or any *.sources file naming a
-# debian.org host. In cross mode the host's own copies of these stay.
+# distribution's own: debian.sources, or any *.sources or *.list file naming
+# a debian.org host (the format must not decide: a backports repository
+# written one way or the other is still the distribution's). In cross mode
+# the host's own copies of these stay.
 rr_apt_distro_source() {
   local u h
   [[ "$1" == etc/apt/sources.list.d/debian.sources ]] && return 0
-  [[ "$1" == *.sources && -f "$STAGE/$1" && ! -L "$STAGE/$1" ]] || return 1
+  [[ ( "$1" == *.sources || "$1" == *.list ) && -f "$STAGE/$1" && ! -L "$STAGE/$1" ]] || return 1
   while IFS= read -r u; do
     [[ "$u" == *://* ]] || continue
     h=${u#*://}; h=${h%%/*}; h=${h##*@}; h=${h%%:*}; h=${h,,}

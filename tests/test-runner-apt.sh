@@ -220,6 +220,7 @@ t_eq "$(sha256sum < "$R/$A/sources.list.d/debian.sources")" "$debsrc_before" "cr
 t_eq "$(sha256sum < "$R/$A/trusted.gpg.d/debian-archive-forky-automatic.asc")" "$key_before" "cross: host's distribution keyring unchanged"
 t_nofile "$R/$A/sources.list" "cross: archived sources.list not restored"
 t_nofile "$R/$A/sources.list.d/backports.sources" "cross: a *.sources on a debian.org host not restored"
+t_nofile "$R/$A/sources.list.d/security.list" "cross: a *.list on a debian.org host not restored"
 t_nofile "$R/$A/trusted.gpg.d/debian-archive-trixie-automatic.asc" "cross: debian-archive-* keyring not restored"
 t_grep 'forky' "$R/$A/sources.list.d/docker.list" "cross: docker.list has the new codename"
 t_nogrep 'trixie' "$R/$A/sources.list.d/docker.list" "cross: docker.list has no old codename"
@@ -246,6 +247,7 @@ kept="$(section 'kept:' <(printf '%s\n' "$pre"))"
 t_eq "$kept" "    etc/apt/sources.list
     etc/apt/sources.list.d/backports.sources
     etc/apt/sources.list.d/debian.sources
+    etc/apt/sources.list.d/security.list
     etc/apt/trusted.gpg.d/debian-archive-trixie-automatic.asc" "cross preview: the archive's distribution sources and keyring listed as kept"
 t_grep '^apt-get -y .*dselect-upgrade' "$CALLS" "cross: packages installed"
 
