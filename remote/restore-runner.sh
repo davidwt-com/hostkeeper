@@ -3123,9 +3123,12 @@ RR_SVC_UFW_EN=0
 RR_SVC_SSH=""       # ssh's action (rr_svc_state), "" when ssh is left alone
 RR_SVC_PORTS=""     # the ssh ports rr_ufw_gate found admitted
 RR_UFW_FAIL=""      # why rr_ufw_gate last failed: ports or rules
+RR_UFW_BAD=""       # the ssh ports rr_ufw_gate last found not admitted
 RR_SVC_DID=()       # ssh and ufw, once the apply acted on them (the hold)
 RR_HOLD_HUP=0       # the session hung up, from the ssh/ufw restart through the hold
 RR_HOLD_SIG=""      # INT or TERM, caught over the same span (rr_hold_traps)
+RR_SSH_REVERT_WHY="" # why rr_ssh_revert did not put ssh back, for the reason
+RR_SSH_BLOCKED=""   # "port N"/"ports N M": the pre-restore config's, the firewall drops them
 
 # rr_svc_conf <unit>: the unit's configuration, as ROOT-relative paths (that
 # may not exist): what the etc phase restores for it.
@@ -3262,16 +3265,18 @@ rr_svc_units() {
 # printed, when either set cannot be determined (a command fails, or names
 # no port): the caller then must not touch the firewall. RR_SSH_EXTRA_PORTS
 # (one per line) adds ports to the union: the etc phase's, from the staged
-# sshd configuration that is not live yet.
+# sshd configuration that is not live yet. With "conf", the configured ports
+# only (no listener needed): those sshd will have once (re)started on the
+# files now on disk, whether or not it runs now (rr_ssh_revert).
 rr_ssh_ports() {
-  local now conf
-  now="$(ss -Hltnp 2> /dev/null)" || return 1
+  local now="" conf mode="${1:-}"
+  if [[ "$mode" != conf ]]; then now="$(ss -Hltnp 2> /dev/null)" || return 1; fi
   conf="$(sshd -T 2> /dev/null)" || return 1
   now="$(printf '%s\n' "$now" | awk '/users:\(\("sshd"/ { n = split($4, a, ":"); if (a[n] ~ /^[0-9]+$/) print a[n] }')"
   conf="$(printf '%s\n' "$conf" | awk '
     $1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }
     $1 == "listenaddress" && ($2 ~ /^\[.*\]:[0-9]+$/ || $2 ~ /^[^:]*:[0-9]+$/) { n = split($2, a, ":"); print a[n] }')"
-  [[ -n "$now" && -n "$conf" ]] || return 1
+  [[ ( -n "$now" || "$mode" == conf ) && -n "$conf" ]] || return 1
   printf '%s\n%s\n%s\n' "$now" "$conf" "${RR_SSH_EXTRA_PORTS:-}" | grep -E '^[0-9]+$' | sort -un
 }
 
@@ -3431,12 +3436,13 @@ rr_ufw_limited() {
 # (rr_ssh_ports) by rr_ufw_allows, in user.rules and, unless IPV6=no, in
 # user6.rules. Otherwise prints the warning lines and returns 1; ports that
 # cannot be determined fail it. RR_UFW_FAIL says why it failed: "ports" (not
-# determined) or "rules" (not admitted).
+# determined) or "rules" (not admitted); RR_UFW_BAD the ports not admitted
+# (IPv4 or IPv6), space-separated. "conf" is passed on to rr_ssh_ports.
 rr_ufw_gate() {
   local out p
   local -a ports=() bad=() bad6=()
-  RR_UFW_FAIL=ports
-  if ! out="$(rr_ssh_ports)"; then
+  RR_UFW_FAIL=ports RR_UFW_BAD=""
+  if ! out="$(rr_ssh_ports "${1:-}")"; then
     echo "  warn: could not tell which ports sshd uses (listening now: ss -Hltnp; configured:"
     echo "        sshd -T); ufw not restarted, as its rules may not admit them"
     return 1
@@ -3451,6 +3457,8 @@ rr_ufw_gate() {
     return 0
   fi
   RR_UFW_FAIL=rules
+  RR_UFW_BAD="$(printf '%s\n' "${bad[@]}" "${bad6[@]}" | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ')"
+  RR_UFW_BAD="${RR_UFW_BAD% }"
   if [[ ${#bad[@]} -gt 0 ]]; then echo "  warn: ufw rules do not allow ssh port ${bad[*]}"; fi
   if [[ ${#bad6[@]} -gt 0 ]]; then
     echo "  warn: ufw IPv6 rules do not allow ssh port ${bad6[*]}"
@@ -3752,15 +3760,25 @@ rr_hold_traps() {
 # apply log records as created is removed (and a directory it created, once
 # empty), one with a backup copy gets that copy back, and the attributes the
 # run snapshotted (.meta: mode, owner, mtime) are set again. A host key put
-# back or removed is said so: the workstation's known_hosts entry changes
-# again. ssh is then restarted only when `sshd -t` passes and the ports the
-# put-back configuration listens on get through the firewall (rr_ssh_fw_ok).
-# When no record exists, or either check fails, nothing is restarted and the
-# recovery steps are printed instead. Returns 1 then.
+# back or removed is said so (once it is certain they stay): the
+# workstation's known_hosts entry changes again.
+#
+# Before writing, /etc/ssh as sshd runs it now is copied (rr_ssh_snap). ssh
+# is then restarted only when `sshd -t` passes on the put-back files and,
+# if sshd is running, an active ufw's rules admit every port the put-back
+# configuration names (rr_ufw_gate conf: sshd -T on the files now on disk,
+# no listener needed). A stopped sshd (its restart in the steps failed, say)
+# is started without the firewall check: it can only gain. When a check
+# refuses, the copy is put back (rr_ssh_unsnap), so the files match the
+# running sshd again and a reboot or a by-hand restart keeps the restored
+# configuration. When no record exists, or a check refuses, nothing is
+# restarted and the recovery steps are printed instead; RR_SSH_REVERT_WHY
+# says why. Returns 1 then.
 rr_ssh_revert() {
-  local base="${ROOT%/}" run log rec p t m u g mt n=0 keys=0 a
+  local base="${ROOT%/}" run log rec p t m u g mt n=0 keys=0 a why="" pw
   local -A orig=() attr=()
   local -a dirs=() paths=()
+  RR_SSH_REVERT_WHY="" RR_SSH_BLOCKED=""
   for log in "$BACKUP_ROOT"/pre-restore/*/etc.log; do
     [[ -f "$log" ]] || continue
     run="${log%/etc.log}"
@@ -3790,6 +3808,13 @@ rr_ssh_revert() {
   if [[ ${#paths[@]} -eq 0 && ${#attr[@]} -eq 0 ]]; then
     echo "services: no pre-restore copy of /etc/ssh was found under $BACKUP_ROOT/pre-restore/ for $ARC_NAME"
     echo "     (no etc phase restoring this archive changed it), so there is nothing to put back."
+    RR_SSH_REVERT_WHY="no pre-restore copy for this archive"
+    rr_ssh_recovery
+    return 1
+  fi
+  if ! rr_ssh_snap; then
+    echo "services: could not copy /etc/ssh to $PRE_DIR/hold-ssh/ first, so nothing was put back"
+    RR_SSH_REVERT_WHY="could not copy /etc/ssh first"
     rr_ssh_recovery
     return 1
   fi
@@ -3820,6 +3845,42 @@ rr_ssh_revert() {
     touch -h -d "@$mt" -- "$t" 2> /dev/null || true
   done
   echo "services: /etc/ssh is as it was before the restore ($n file(s) put back or removed)"
+  if ! sshd -t > /dev/null 2>&1; then
+    echo "services: sshd -t FAILED on the pre-restore configuration; ssh not restarted"
+    why="pre-restore config fails sshd -t"
+  elif ! systemctl is-active --quiet ssh; then
+    echo "services: ssh is not running, so it is started on the pre-restore configuration without"
+    echo "     a firewall check (a stopped sshd can only gain)"
+  # The firewall check reads the rules on disk: when the etc phase wrote ufw
+  # files but ufw was not restarted, those are not the running ones (the etc
+  # phase's own ufw gate made sure the restored rules admit ssh).
+  elif systemctl cat ufw > /dev/null 2>&1 && systemctl is-active --quiet ufw \
+       && ! rr_ufw_gate conf > /dev/null; then
+    if [[ "$RR_UFW_FAIL" == ports ]]; then
+      echo "services: ufw is active and the ports the pre-restore configuration names could not be"
+      echo "     determined (sshd -T); ssh not restarted"
+      why="its ports could not be checked against the firewall"
+    else
+      pw=port
+      if [[ "$RR_UFW_BAD" == *" "* ]]; then pw=ports; fi
+      echo "services: ufw is active and its rules do not admit $pw $RR_UFW_BAD, which the pre-restore"
+      echo "     configuration listens on; ssh not restarted"
+      RR_SSH_BLOCKED="$pw $RR_UFW_BAD"
+      why="firewall does not admit $pw $RR_UFW_BAD"
+    fi
+  fi
+  if [[ -n "$why" ]]; then
+    RR_SSH_REVERT_WHY=$why
+    if rr_ssh_unsnap; then
+      echo "services: /etc/ssh left as it runs now (the restored configuration), from $PRE_DIR/hold-ssh/."
+      echo "     The restored configuration stays in effect across a reboot."
+    else
+      echo "services: could NOT put /etc/ssh back as sshd runs it now; the copy is under $PRE_DIR/hold-ssh/ssh/."
+      echo "     Until it is, a reboot or a restart starts sshd on the pre-restore files."
+    fi
+    rr_ssh_recovery
+    return 1
+  fi
   if (( keys == 1 )); then
     # They are put back all the same: a mismatch may be what failed the login.
     echo "services: the SSH host keys are back to the fresh host's, so the known_hosts entry"
@@ -3827,30 +3888,63 @@ rr_ssh_revert() {
     echo "     your workstation (this runner never runs it):"
     rr_known_hosts_cmd
   fi
-  if ! sshd -t > /dev/null 2>&1; then
-    echo "services: sshd -t FAILED on the pre-restore configuration; ssh not restarted"
-    rr_ssh_recovery
-    return 1
-  fi
-  # The firewall: with ufw active, the ports the put-back configuration
-  # listens on (sshd -T reads the files now on disk) must be admitted by the
-  # rules ufw runs. The gate reads the rules on disk: when the etc phase wrote
-  # ufw files but ufw was not restarted, those are not the running ones (the
-  # etc phase's own ufw gate made sure the restored rules admit ssh).
-  if ! rr_ssh_fw_ok; then
-    rr_ssh_fw_why
-    echo "services: the pre-restore configuration may listen where the firewall drops it; ssh not restarted"
-    echo "     (sshd still runs on the restored configuration). Admit its ports in ufw before restarting ssh."
-    rr_ssh_recovery
-    return 1
-  fi
   echo "services: systemctl restart ssh"
   if ! systemctl restart ssh; then
     echo "services: systemctl restart ssh FAILED"
+    RR_SSH_REVERT_WHY="its restart failed"
     rr_ssh_recovery
     return 1
   fi
   echo "services: ssh restarted on its pre-restore configuration"
+}
+
+# rr_ssh_snap: before rr_ssh_revert writes, copy /etc/ssh as sshd runs it now
+# (the restored configuration) to $PRE_DIR/hold-ssh/ssh (root-only; cp -a
+# keeps contents, links, mode, owner and mtime). Status 1 when it cannot.
+rr_ssh_snap() {
+  local snap="$PRE_DIR/hold-ssh"
+  rr_pre_dir hold-ssh || return 1
+  rm -rf -- "${snap:?}/ssh" || return 1
+  cp -a -- "${ROOT%/}/etc/ssh" "$snap/ssh"
+}
+
+# rr_same <a> <b>: 0 when both are regular files with the same contents, or
+# both symlinks with the same target.
+rr_same() {
+  if [[ -L "$1" || -L "$2" ]]; then
+    [[ -L "$1" && -L "$2" && "$(readlink -- "$1")" == "$(readlink -- "$2")" ]]
+  else
+    [[ -f "$1" && -f "$2" ]] && cmp -s -- "$1" "$2"
+  fi
+}
+
+# rr_ssh_unsnap: put /etc/ssh back exactly as rr_ssh_snap copied it: what is
+# not in the copy goes, what is missing or differs comes back from it (a
+# directory is made, anything else copied with cp -a), then every entry's
+# owner, mode and mtime are set from the copy, deepest first and /etc/ssh
+# itself last, so no later change moves a directory's mtime. Status 1 when a
+# step failed.
+rr_ssh_unsnap() {
+  local s="$PRE_DIR/hold-ssh/ssh" d="${ROOT%/}/etc/ssh" p rc=0
+  [[ -d "$s" && ! -L "$s" && -d "$d" && ! -L "$d" ]] || return 1
+  while IFS= read -r -d '' p; do
+    if [[ -e "$s/$p" || -L "$s/$p" ]]; then continue; fi
+    rm -rf -- "${d:?}/${p:?}" || rc=1
+  done < <(find "$d" -mindepth 1 -depth -printf '%P\0')
+  while IFS= read -r -d '' p; do
+    if [[ -d "$s/$p" && ! -L "$s/$p" ]]; then
+      if [[ -L "$d/$p" || ( -e "$d/$p" && ! -d "$d/$p" ) ]]; then rm -f -- "${d:?}/${p:?}" || rc=1; fi
+      if [[ ! -d "$d/$p" ]]; then mkdir -- "$d/$p" || rc=1; fi
+    elif ! rr_same "$s/$p" "$d/$p"; then
+      if ! { rm -rf -- "${d:?}/${p:?}" && cp -a -- "$s/$p" "$d/$p"; }; then rc=1; fi
+    fi
+  done < <(find "$s" -mindepth 1 -printf '%P\0')
+  while IFS= read -r -d '' p; do
+    chown -h --reference="$s/$p" -- "$d/$p" || rc=1
+    if [[ ! -L "$s/$p" ]]; then chmod --reference="$s/$p" -- "$d/$p" || rc=1; fi
+    touch -h -r "$s/$p" -- "$d/$p" || rc=1
+  done < <(find "$s" -depth -printf '%P\0')
+  return $rc
 }
 
 # rr_ssh_recovery: what the operator can do by hand (from the provider's
@@ -3865,7 +3959,11 @@ rr_ssh_recovery() {
   echo "       this restore) and put back what refuses your login"
   echo "     - see how sshd treats your login: sshd -T -C user=<you>,host=<your address>,addr=<your address>"
   echo "       (pubkeyauthentication, allowusers/allowgroups, denyusers/denygroups, authorizedkeysfile)"
-  echo "     - then: sshd -t && systemctl restart ssh"
+  if [[ -n "$RR_SSH_BLOCKED" ]]; then
+    echo "     - then, only after admitting $RR_SSH_BLOCKED in ufw: sshd -t && systemctl restart ssh"
+  else
+    echo "     - then: sshd -t && systemctl restart ssh"
+  fi
   if [[ " ${RR_SVC_DID[*]} " == *" ufw "* ]]; then
     echo "     - ufw was restarted on the restored rules: if they drop ssh, ufw disable (and fix the"
     echo "       rules before enabling it again)"
@@ -3958,7 +4056,7 @@ rr_services_hold() {
         echo "     the rules before enabling it again."
       fi
     else
-      RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh NOT put back"
+      RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh NOT put back${RR_SSH_REVERT_WHY:+ ($RR_SSH_REVERT_WHY)}"
     fi
   fi
   rr_run_traps

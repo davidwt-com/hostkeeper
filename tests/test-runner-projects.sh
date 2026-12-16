@@ -982,7 +982,9 @@ t_grep '^  put back: etc/ssh/sshd_config$' "$OUT" "hold, other archive: sshd_con
 t_nogrep 'older restore' "$R/etc/ssh/sshd_config" "hold, other archive: not from an older restore's record"
 t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "hold, other archive: /etc/ssh as before THIS restore"
 # No record for this archive at all: the steps, naming it.
-rm -rf "$(ls -d "$B"/pre-restore/2* | tail -1)"
+for d in "$B"/pre-restore/*/; do
+  if [[ "$(cat "$d/archive" 2>/dev/null)" == "$FX_NAME" ]]; then rm -rf "$d"; fi
+done
 STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
 t_eq "$(grep -c '^  put back' "$OUT")" "0" "hold, other archive: nothing taken from another archive's record"
 t_grep "no pre-restore copy of /etc/ssh was found.*$FX_NAME" "$OUT" "hold, no record for this archive: says so, naming it"
@@ -995,13 +997,70 @@ rules 22
 echo "Port 2222" >> "$R/etc/ssh/sshd_config"
 ARC="$(fx_archive "$E/a" --etc)"
 rr "yes\n" "$ARC" etc
+ssh1="$(tree_state "$R/etc/ssh")"
 STUB_SSHD_PORT_WHEN="# fresh 2222" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
 t_eq "$RC" "0" "hold, firewall blocks the old port: exit 0"
-t_grep '^  put back: etc/ssh/sshd_config$' "$OUT" "hold, firewall blocks the old port: files put back"
+t_grep '^  put back: etc/ssh/sshd_config$' "$OUT" "hold, firewall blocks the old port: files put back first"
 t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "1" "hold, firewall blocks the old port: ssh not restarted again"
-t_grep 'ufw is active and its restored rules do not admit every ssh port' "$OUT" "hold, firewall blocks the old port: says why"
+t_grep 'ufw is active and its rules do not admit port 2222' "$OUT" "hold, firewall blocks the old port: says why, naming the port"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh1" "hold, firewall blocks the old port: /etc/ssh back as sshd runs it (restored)"
+t_grep '/etc/ssh left as it runs now \(the restored configuration\)' "$OUT" "hold, firewall blocks the old port: says so"
+t_grep 'stays in effect across a reboot' "$OUT" "hold, firewall blocks the old port: warns about a reboot"
+t_nogrep 'host keys are back' "$OUT" "hold, firewall blocks the old port: no host-key line (the keys stay)"
 t_grep 'sshd -T -C user=<you>' "$OUT" "hold, firewall blocks the old port: the recovery steps"
-t_grep 'services: incomplete: .*ssh NOT put back' "$OUT" "hold, firewall blocks the old port: incomplete"
+t_nogrep '^     - then: sshd -t && systemctl restart ssh$' "$OUT" "hold, firewall blocks the old port: no bare restart line"
+t_grep 'only after admitting port 2222 in ufw' "$OUT" "hold, firewall blocks the old port: the restart line qualified"
+t_nogrep '\(above\)' "$OUT" "hold, firewall blocks the old port: no pointer to hidden output"
+t_grep 'services: incomplete: .*ssh NOT put back \(firewall does not admit port 2222\)' "$OUT" \
+  "hold, firewall blocks the old port: incomplete, with why"
+
+# The pre-restore configuration fails sshd -t: the same, /etc/ssh back as it runs.
+new_env hold-sshd-t --etc
+rules 22
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+ssh1="$(tree_state "$R/etc/ssh")"
+STUB_SSHD_T_FAIL_WHEN="# fresh" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
+t_eq "$RC" "0" "hold, pre-restore config fails sshd -t: exit 0"
+t_grep 'sshd -t FAILED on the pre-restore configuration' "$OUT" "hold, pre-restore config fails sshd -t: says so"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "1" "hold, pre-restore config fails sshd -t: ssh not restarted again"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh1" "hold, pre-restore config fails sshd -t: /etc/ssh back as sshd runs it"
+t_grep '/etc/ssh left as it runs now' "$OUT" "hold, pre-restore config fails sshd -t: says so"
+t_grep 'services: incomplete: .*ssh NOT put back \(pre-restore config fails sshd -t\)' "$OUT" \
+  "hold, pre-restore config fails sshd -t: incomplete, with why"
+
+# The steps' ssh restart failed (sshd down, not listening), ufw active: the
+# revert starts it on the pre-restore configuration, without asking the
+# firewall (a stopped sshd can only gain).
+new_env hold-ssh-down --etc
+rules 22
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+STUB_SYSTEMCTL_FAIL_ONCE="restart ssh" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
+t_eq "$RC" "2" "hold, sshd down: the steps failed (exit 2)"
+t_grep 'services: systemctl restart ssh FAILED' "$OUT" "hold, sshd down: the steps' restart failed"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "2" "hold, sshd down: the revert restarts ssh"
+t_grep 'services: ssh restarted on its pre-restore configuration' "$OUT" "hold, sshd down: ssh back up"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "hold, sshd down: /etc/ssh identical to before the restore"
+t_nogrep '\(above\)' "$OUT" "hold, sshd down: no pointer to hidden output"
+t_grep 'ssh is not running, so it is started on the pre-restore configuration' "$OUT" "hold, sshd down: says it skips the firewall check, as sshd is down"
+
+# After the hold, ok or not, the run's own signal handling is back
+# (rr_stage's: an interrupt ends the run with 130, a hangup 129, a TERM 143).
+for ans in ok no; do
+  got="$(
+    export PATH="$BIN:$PATH"
+    source "$RUNNER"
+    RR_SVC_DID=(ufw)
+    rr_hold_traps
+    rr_services_hold <<< "$ans" > /dev/null 2>&1
+    trap -p INT HUP TERM
+  )"
+  t_eq "$got" "trap -- 'rr_interrupted' SIGINT
+trap -- 'exit 129' SIGHUP
+trap -- 'exit 143' SIGTERM" "after the hold ($ans): the run's traps are back"
+done
 
 # hold_bg <name>: an env whose etc phase restored /etc/ssh (ssh0 is its tree
 # before), then services started in the background as its own job (set -m:

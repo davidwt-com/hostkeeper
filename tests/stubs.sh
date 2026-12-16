@@ -12,6 +12,8 @@
 #
 #   STUB_SSHD_PRE_RC      exit code of `sshd -t -f <file>` (staged check), default 0
 #   STUB_SSHD_POST_RC     exit code of `sshd -t` (post-write check), default 0
+#   STUB_SSHD_T_FAIL_WHEN `sshd -t` exits 1 while $ROOT/etc/ssh/sshd_config
+#                         contains this text (a check that follows the files)
 #   STUB_SSHD_PORT        port printed by `sshd -T` as "port N", default 22
 #   STUB_SSHD_PORT_WHEN   "TEXT PORT": `sshd -T` prints "port PORT" instead
 #                         while $ROOT/etc/ssh/sshd_config contains TEXT (a
@@ -56,6 +58,10 @@
 #                         inherited the signal as ignored, the stub dies of it
 #   STUB_SYSTEMCTL_FAIL   `systemctl <args>` exits 1 when <args> equals this
 #                         string exactly (e.g. "restart docker")
+#   STUB_SYSTEMCTL_FAIL_ONCE  "restart <unit>": only the run's first such call
+#                         fails (calls.log), and it leaves the unit down until
+#                         the next one: `systemctl is-active <unit>` reports it
+#                         inactive and, for ssh, `ss` shows no sshd listener
 #   STUB_SYSTEMCTL_LINKS  when set, `systemctl enable <unit>` creates the
 #                         link $ROOT/etc/systemd/system/multi-user.target.wants/<unit>
 #                         as the real one would
@@ -158,6 +164,13 @@ safe_root() {
 
 in_owned() { [[ -n "${STUB_OWNED:-}" && -f "$STUB_OWNED" ]] && grep -qxF -- "$1" "$STUB_OWNED"; }
 
+# unit_down <unit>: 0 while STUB_SYSTEMCTL_FAIL_ONCE's failed restart of the
+# unit is the only one in this run so far (no later restart brought it up).
+unit_down() {
+  [[ "${STUB_SYSTEMCTL_FAIL_ONCE:-}" == "restart $1" ]] \
+    && (( $(grep -cxF -- "systemctl restart $1" "$STUB_STATE/calls.log") == 1 ))
+}
+
 # acct_fail: honour STUB_ACCOUNT_FAIL for the account tools.
 acct_fail() { if [[ -n "${STUB_ACCOUNT_FAIL:-}" && "$name $*" == "$STUB_ACCOUNT_FAIL" ]]; then exit 1; fi; }
 
@@ -204,7 +217,12 @@ case "$name" in
         fi
         exit 0 ;;
       *-t*-f*|*-f*-t*) exit "${STUB_SSHD_PRE_RC:-0}" ;;
-      *-t*) exit "${STUB_SSHD_POST_RC:-0}" ;;
+      *-t*)
+        if [[ -n "${STUB_SSHD_T_FAIL_WHEN:-}" && -n "${ROOT:-}" ]] \
+           && grep -qF -- "$STUB_SSHD_T_FAIL_WHEN" "${ROOT%/}/etc/ssh/sshd_config" 2> /dev/null; then
+          exit 1
+        fi
+        exit "${STUB_SSHD_POST_RC:-0}" ;;
     esac
     exit 0
     ;;
@@ -440,7 +458,9 @@ case "$name" in
       kill -s "${STUB_SYSTEMCTL_KILL%% *}" "$PPID" "$$"
     fi
     if [[ -n "${STUB_SYSTEMCTL_FAIL:-}" && "$*" == "$STUB_SYSTEMCTL_FAIL" ]]; then exit 1; fi
+    if [[ "$*" == "${STUB_SYSTEMCTL_FAIL_ONCE:-}" ]] && unit_down "${*: -1}"; then exit 1; fi
     if [[ "${1:-}" == "is-active" ]]; then
+      if unit_down "${*: -1}"; then exit 3; fi
       for u in ${STUB_SYSTEMCTL_INACTIVE:-}; do
         if [[ "$u" == "${*: -1}" ]]; then exit 3; fi
       done
@@ -480,6 +500,7 @@ case "$name" in
        && (( $(grep -c '^ss ' "$STUB_STATE/calls.log") >= ${STUB_SS_LATER%% *} )); then
       ports="${STUB_SS_LATER#* }"
     fi
+    if unit_down ssh; then ports=none; fi
     for p in $ports; do
       [[ "$p" == none ]] && continue
       echo "LISTEN 0      128             [::]:$p             [::]:*    users:((\"sshd\",pid=100,fd=3))"
