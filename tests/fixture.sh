@@ -19,6 +19,8 @@
 #         --debian-version      etc/debian_version
 #         --debian-sources      etc/apt/sources.list.d/debian.sources with
 #                               "Suites: C C-updates"
+#         --debian-sources-nospace   the same, written "Suites:C C-updates"
+#         --debian-sources-nosuite   a debian.sources with no Suites line
 #         --sources-list        etc/apt/sources.list whose first deb line has
 #                               an options block and suite C-updates
 #       A real Debian archive is --os-release-symlink --debian-version
@@ -49,7 +51,9 @@ FX_KEY_AGENTOPT="command=\"exec ssh-agent\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-AGE
 # escaped quote): only sshd-style quote-aware skipping of the options finds
 # the real type and body. Both must be appended; neither body may print.
 FX_KEY_FAKEOPT1="command=\"echo ssh-ed25519 AAAAfake\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-FAKEOPT1-${FX_SENTINEL} alice@fake1"
-FX_KEY_FAKEOPT2="command=\"echo \\\"q\\\" ssh-ed25519 AAAAfake\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-FAKEOPT2-${FX_SENTINEL} alice@fake2"
+# One (odd) escaped quote: a parser that toggles on every quote character
+# ends the option early and takes AAAAfake for the body, leaking the real one.
+FX_KEY_FAKEOPT2="command=\"echo \\\" ssh-ed25519 AAAAfake\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-FAKEOPT2-${FX_SENTINEL} alice@fake2"
 # The second login-keys file sshd reads by default.
 FX_KEY_K2HOST="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-K2HOST-${FX_SENTINEL} alice@k2new"
 FX_KEY_K2ARCH="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-K2ARCH-${FX_SENTINEL} alice@k2old"
@@ -99,6 +103,8 @@ fx_archive() {
       --lsb-release) lsb=1; shift ;;
       --debian-version) debver=1; shift ;;
       --debian-sources) debsrc=1; shift ;;
+      --debian-sources-nospace) debsrc=2; shift ;;
+      --debian-sources-nosuite) debsrc=3; shift ;;
       --sources-list) srclist=1; shift ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
@@ -117,10 +123,16 @@ fx_archive() {
     printf '# %s\nDISTRIB_ID=%s\nDISTRIB_CODENAME=%s\n' "$FX_SENTINEL" "${id^}" "$codename" > "$src/etc/lsb-release"
   fi
   if [[ $debver -eq 1 ]]; then _fx_file "$src/etc/debian_version" 644 '13.2'; fi
-  if [[ $debsrc -eq 1 ]]; then
+  if [[ $debsrc -ne 0 ]]; then
     mkdir -p "$src/etc/apt/sources.list.d"
-    printf '# %s\nTypes: deb\nURIs: http://mirror.example/debian\nSuites: %s %s-updates\nComponents: main\n' \
-      "$FX_SENTINEL" "$codename" "$codename" > "$src/etc/apt/sources.list.d/debian.sources"
+    {
+      printf '# %s\nTypes: deb\nURIs: http://mirror.example/debian\n' "$FX_SENTINEL"
+      case $debsrc in
+        1) printf 'Suites: %s %s-updates\n' "$codename" "$codename" ;;
+        2) printf 'Suites:%s %s-updates\n' "$codename" "$codename" ;;
+      esac
+      printf 'Components: main\n'
+    } > "$src/etc/apt/sources.list.d/debian.sources"
   fi
   if [[ $srclist -eq 1 ]]; then
     mkdir -p "$src/etc/apt"

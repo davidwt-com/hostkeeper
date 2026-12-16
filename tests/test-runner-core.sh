@@ -158,6 +158,13 @@ release_ok real-debian-cross cross --os-release-symlink --debian-version --debia
 t_grep 'CROSS-RELEASE.*bookworm.*trixie' "$OUT" "release via debian.sources: codename read, not assumed"
 release_ok sources-list-cross cross --no-os-release --debian-version --sources-list --codename bookworm
 t_grep 'CROSS-RELEASE.*bookworm.*trixie' "$OUT" "release via sources.list: suffix stripped from the first deb line"
+release_ok sources-nospace cross --os-release-symlink --debian-version --debian-sources-nospace --codename bookworm
+t_grep 'CROSS-RELEASE.*bookworm.*trixie' "$OUT" "release via 'Suites:' with no space: suite read"
+# A debian.sources that names no suite falls through to sources.list.
+release_ok sources-nosuite cross --os-release-symlink --debian-version --debian-sources-nosuite --sources-list \
+  --codename bookworm
+t_grep 'CROSS-RELEASE.*bookworm.*trixie' "$OUT" "release: debian.sources without a suite falls back to sources.list"
+t_grep 'from etc/debian_version \+ etc/apt/sources.list\)' "$OUT" "release: says it used sources.list"
 
 # --- staging + home with yes -----------------------------------------------
 
@@ -250,6 +257,22 @@ t_nogrep 'apply this phase' "$OUT" "home again: no prompt"
 t_eq "$(cat "$E/leftover")" "yes" "home again: stdin not read"
 t_eq "$(grep -c ARCHONLY "$KEYS")" "1" "keys again: nothing appended"
 t_eq "$(grep -c K2ARCH "$KEYS2")" "1" "keys2 again: nothing appended"
+
+# --- a symlinked ancestor of the account homes ---------------------------------
+
+# $R/home itself links outside the target: refused, and nothing at all is
+# written behind the link, not even by the login-key merge.
+new_env homelink
+mv "$R/home" "$E/realhome"
+ln -s "$E/realhome" "$R/home"
+link_before="$(tree_state "$E/realhome")"
+ARC="$(fx_archive "$E/a")"
+rr "yes\n" "$ARC" home
+t_eq "$RC" "0" "home is a symlink: exit 0"
+t_grep 'refused: home is a symlink' "$OUT" "home is a symlink: refused and listed"
+t_nogrep '^ *(key \+|keys:)' "$OUT" "home is a symlink: no key previewed or merged"
+t_eq "$(readlink "$R/home")" "$E/realhome" "home is a symlink: still the same symlink"
+t_eq "$(tree_state "$E/realhome")" "$link_before" "home is a symlink: nothing written behind it"
 
 # --- an existing keys file keeps its owner and mode ----------------------------
 

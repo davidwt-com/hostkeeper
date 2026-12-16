@@ -48,6 +48,7 @@ RR_RELEASE_FILES=(etc/os-release usr/lib/os-release etc/lsb-release etc/debian_v
 RR_KEY_FILES=(authorized_keys authorized_keys2)
 RR_MEMBERS=""
 RR_RELEASE_FROM=""
+RR_PRUNED=()
 
 ROOT=/
 BACKUP_ROOT=/var/backups/hostkeeper
@@ -187,11 +188,14 @@ rr_archive_release() {
   if rr_member_file etc/debian_version; then
     OLD_ID=debian
     suite=""
+    # deb822 field: "Suites:" with or without a space, any case. A file that
+    # names no suite falls through to sources.list.
     if rr_member_file etc/apt/sources.list.d/debian.sources; then
-      suite="$(rr_member_text etc/apt/sources.list.d/debian.sources \
-        | awk 'tolower($1) == "suites:" { print $2; exit }')"
+      suite="$(rr_member_text etc/apt/sources.list.d/debian.sources | awk '
+        tolower($0) ~ /^suites:/ { sub(/^[^:]*:[ \t]*/, ""); split($0, s, /[ \t]+/); print s[1]; exit }')"
       RR_RELEASE_FROM="etc/debian_version + etc/apt/sources.list.d/debian.sources"
-    elif rr_member_file etc/apt/sources.list; then
+    fi
+    if [[ -z "$suite" ]] && rr_member_file etc/apt/sources.list; then
       # deb [options] URI suite components; the options block may span tokens.
       suite="$(rr_member_text etc/apt/sources.list | awk '
         $1 == "deb" {
@@ -324,15 +328,19 @@ rr_rsync() { (umask 022 && rsync -a -O --checksum --no-implied-dirs --from0 "$@"
 # that is a symlink at the target, with everything under it, and print it as
 # refused. rsync would otherwise delete the link and put a real directory in
 # its place, hiding the host's data behind it; following it instead (-K)
-# would write wherever it points. Neither is acceptable.
+# would write wherever it points. Neither is acceptable. Each refused path is
+# also added (ROOT-relative) to RR_PRUNED, which rr_run_phase resets per
+# phase, so later steps of the phase (the key merge) stay out of it too.
 rr_prune_symlinked_dirs() {
-  local list=$1 src="${2%/}" dst="${3%/}" p r tmp
+  local list=$1 src="${2%/}" dst="${3%/}" p r tmp rel
   local -a refused=()
+  rel="$(rr_rel "$dst")" || return 1
   while IFS= read -r -d '' p; do
     if [[ -d "$src/$p" && ! -L "$src/$p" && -L "$dst/$p" ]]; then refused+=("$p"); fi
   done < "$list"
   [[ ${#refused[@]} -gt 0 ]] || return 0
   for r in "${refused[@]}"; do
+    RR_PRUNED+=("$rel$r")
     echo "  refused: $(rr_log_name "$r") is a symlink on this host; left untouched, nothing restored under it"
   done
   tmp="$(mktemp "$WORK/prune.XXXXXX")" || return 1
@@ -475,6 +483,7 @@ rr_run_phase() {
     echo "$phase: could not list the archive's paths; nothing written" >&2
     exit 2
   fi
+  RR_PRUNED=()
   if ! rr_prune_symlinked_dirs "$RR_LIST" "$STAGE" "$ROOT"; then
     echo "$phase: could not filter the path list; nothing written" >&2
     exit 2
@@ -563,17 +572,27 @@ rr_key_accounts() {
   return 0
 }
 
-# rr_keys_refusal <home> [<keys-file>]: sets RR_REFUSED to the first of the
-# account home, its .ssh and (when named) that keys file which is a symlink
-# or not the expected type on the target, or "" when none is. The merge
-# never writes through such a path.
+# rr_keys_refusal <home> [<keys-file>]: sets RR_REFUSED to the first path
+# that rules the account out, or "" when none does:
+#   - the home at or under a directory the engine pruned (RR_PRUNED);
+#   - ANY component from ROOT down to the home, its .ssh and (when named)
+#     that keys file, that is a symlink on the target (so /home itself
+#     being a link counts, not just the account's own directory);
+#   - a .ssh that is not a directory, a keys file that is not a regular file.
+# The merge never writes through such a path.
 rr_keys_refusal() {
-  local h=$1 kf=${2:-} b="${ROOT%/}" p
-  local -a paths=("$h" "$h/.ssh")
+  local h=$1 kf=${2:-} b="${ROOT%/}" p r acc=""
+  local -a paths=()
   RR_REFUSED="" RR_REFUSED_WHY=""
-  if [[ -n "$kf" ]]; then paths+=("$h/.ssh/$kf"); fi
-  for p in "${paths[@]}"; do
-    if [[ -L "$b/$p" ]]; then RR_REFUSED=$p; RR_REFUSED_WHY="is a symlink"; return 0; fi
+  for r in "${RR_PRUNED[@]}"; do
+    if [[ "$h" == "$r" || "$h" == "$r"/* ]]; then
+      RR_REFUSED=$r; RR_REFUSED_WHY="is a symlink"; return 0
+    fi
+  done
+  IFS=/ read -r -a paths <<< "$h"
+  for p in "${paths[@]}" .ssh ${kf:+"$kf"}; do
+    acc="${acc:+$acc/}$p"
+    if [[ -L "$b/$acc" ]]; then RR_REFUSED=$acc; RR_REFUSED_WHY="is a symlink"; return 0; fi
   done
   if [[ -e "$b/$h/.ssh" && ! -d "$b/$h/.ssh" ]]; then
     RR_REFUSED="$h/.ssh"; RR_REFUSED_WHY="is not a directory"
@@ -692,55 +711,73 @@ rr_merge_keys() {
 
 # rr_append_keys <phase> <home> <keys-file>: append the archived keys the
 # host's file lacks. Writes never follow a symlink:
-#   - the symlink/type checks are repeated immediately before writing;
-#   - the work happens from inside .ssh, entered by its physical path and
-#     verified against the home's, so swapping .ssh for a link after the
-#     checks cannot redirect it;
-#   - the new content is built in a temp file there and renamed over the
-#     keys file; a rename replaces a symlink at the destination, it never
-#     writes through it.
+#   - the refusal checks (every path component from ROOT down) are repeated
+#     immediately before writing;
+#   - the work happens from inside the home and then .ssh, each entered with
+#     cd -P and verified against the PHYSICAL ROOT plus the account's
+#     relative path (ROOT is resolved at startup), so a link anywhere from
+#     ROOT down, swapped in at any time, makes the check fail;
+#   - a missing .ssh is created relative to that verified home;
+#   - an existing keys file is first backed up with cp -a (which never
+#     follows a link), and only the backup is read and used as the owner/mode
+#     reference, so a link swapped in after the check can neither be read
+#     through nor lend its attributes;
+#   - the new content is built in a temp file in .ssh and renamed over the
+#     keys file; a rename replaces a link at the destination, never writes
+#     through it.
 # An existing file keeps its owner and mode. Only what the merge creates (the
 # file, or .ssh) gets the account's ownership, taken from the home, at 0600
-# (.ssh 0700). The old file is backed up into $PRE_DIR and a created file is
-# logged, so rr_rollback undoes the merge too.
+# (.ssh 0700). Backups and a log of created entries let rr_rollback undo it.
 rr_append_keys() {
-  local phase=$1 h=$2 kf=$3 b="${ROOT%/}" new owner home_phys tag=""
-  local src="$STAGE/$h/.ssh/$kf" sshdir="$b/$h/.ssh" hostf=/dev/null
+  local phase=$1 h=$2 kf=$3 b="${ROOT%/}" hostf=/dev/null
+  local src="$STAGE/$h/.ssh/$kf" bakdir="$PRE_DIR/$phase/$h/.ssh"
   rr_keys_refusal "$h" "$kf"
   if [[ -n "$RR_REFUSED" ]]; then
     echo "  refused: $RR_REFUSED $RR_REFUSED_WHY (changed during the run)" >&2
     return 1
   fi
-  if [[ -f "$sshdir/$kf" ]]; then hostf="$sshdir/$kf"; fi
-  new="$(rr_new_keys "$hostf" "$src" lines)" || return 1
-  [[ -n "$new" ]] || return 0
-  owner="$(stat -c '%u:%g' -- "$b/$h")" || return 1
-  home_phys="$(cd -P -- "$b/$h" && pwd -P)" || return 1
-  if [[ ! -e "$sshdir" ]]; then
-    mkdir -m 700 -- "$sshdir" || return 1
-    chown -h -- "$owner" "$sshdir" || return 1
-    printf 'cd+++++++++ %s/\n' "$(rr_log_name "$h/.ssh")" >> "$PRE_DIR/$phase.log"
-  fi
+  # Only decides whether there is anything to do; the lines written are
+  # computed again below, from the backup.
+  if [[ -f "$b/$h/.ssh/$kf" ]]; then hostf="$b/$h/.ssh/$kf"; fi
+  [[ -n "$(rr_new_keys "$hostf" "$src" lines)" ]] || return 0
   (
-    tmp=""
+    tmp="" new="" owner="" bak=/dev/null tag=""
     trap 'if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi' EXIT
-    cd -P -- "$sshdir" || exit 1
-    if [[ "$(pwd -P)" != "$home_phys/.ssh" ]]; then
-      echo "  refused: $h/.ssh changed during the run" >&2
+    if ! cd -P -- "$b/$h" 2> /dev/null || [[ "$(pwd -P)" != "$b/$h" ]]; then
+      echo "  refused: $h is not where it was checked (a symlink on the way?)" >&2
+      exit 1
+    fi
+    owner="$(stat -c '%u:%g' .)" || exit 1
+    if [[ ! -e .ssh && ! -L .ssh ]]; then
+      mkdir -m 700 .ssh || exit 1
+      chown -h -- "$owner" .ssh || exit 1
+      printf 'cd+++++++++ %s/\n' "$(rr_log_name "$h/.ssh")" >> "$PRE_DIR/$phase.log"
+    fi
+    if ! cd -P .ssh 2> /dev/null || [[ "$(pwd -P)" != "$b/$h/.ssh" ]]; then
+      echo "  refused: $h/.ssh is not where it was checked (a symlink?)" >&2
       exit 1
     fi
     if [[ -L "$kf" || ( -e "$kf" && ! -f "$kf" ) ]]; then
       echo "  refused: $h/.ssh/$kf changed during the run" >&2
       exit 1
     fi
-    tmp="$(mktemp ".$kf.restore.XXXXXX")" || exit 1
     if [[ -e "$kf" ]]; then
-      mkdir -p -- "$PRE_DIR/$phase/$h/.ssh" || exit 1
-      cp -a -- "$kf" "$PRE_DIR/$phase/$h/.ssh/" || exit 1
-      cat -- "$kf" > "$tmp" || exit 1
+      mkdir -p -- "$bakdir" || exit 1
+      cp -a -- "$kf" "$bakdir/" || exit 1
+      bak="$bakdir/$kf"
+      if [[ -L "$bak" || ! -f "$bak" ]]; then
+        echo "  refused: $h/.ssh/$kf changed during the run" >&2
+        exit 1
+      fi
+    fi
+    new="$(rr_new_keys "$bak" "$src" lines)" || exit 1
+    [[ -n "$new" ]] || exit 0
+    tmp="$(mktemp ".$kf.restore.XXXXXX")" || exit 1
+    if [[ "$bak" != /dev/null ]]; then
+      cat -- "$bak" > "$tmp" || exit 1
       if [[ -s "$tmp" && -n "$(tail -c 1 -- "$tmp")" ]]; then echo >> "$tmp"; fi
-      chown -h --reference="$kf" -- "$tmp" || exit 1
-      chmod --reference="$kf" -- "$tmp" || exit 1
+      chown -h --reference="$bak" -- "$tmp" || exit 1
+      chmod --reference="$bak" -- "$tmp" || exit 1
     else
       chown -h -- "$owner" "$tmp" || exit 1
       chmod 600 -- "$tmp" || exit 1
@@ -749,9 +786,9 @@ rr_append_keys() {
     printf '%s\n' "$new" >> "$tmp" || exit 1
     mv -f -T -- "$tmp" "$kf" || exit 1
     tmp=""
+    if [[ "$kf" != "${RR_KEY_FILES[0]}" ]]; then tag=" ($kf)"; fi
+    echo "  keys: ${h##*/} +$(printf '%s\n' "$new" | wc -l)$tag"
   ) || return 1
-  if [[ "$kf" != "${RR_KEY_FILES[0]}" ]]; then tag=" ($kf)"; fi
-  echo "  keys: ${h##*/} +$(printf '%s\n' "$new" | wc -l)$tag"
 }
 
 # --- phases ------------------------------------------------------------------
