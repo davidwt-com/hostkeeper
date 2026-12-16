@@ -199,6 +199,25 @@ for loc in C.UTF-8 en_US.UTF-8; do
   t_nogrep 'invalid|syntax error|integer' "$T_TMP/out.txt" "non-ASCII digit, $loc, live: no arithmetic error"
 done
 
+# --- one mode only ------------------------------------------------------------------
+#
+# The last mode flag used to win, so --compare followed by --baseline went
+# live. Two mode flags, in any order, are bad usage, refused before anything
+# is sourced (the stub's marker never appears).
+printf 'reachable: yes\n' > "$T_TMP/f.txt"
+F="$T_TMP/f.txt"
+for args in "--compare $F $F --baseline" "--baseline --compare $F $F" \
+            "--compare $F $F --against $F" "--against $F --compare $F $F" \
+            "--baseline --against $F" "--against $F --baseline" \
+            "--compare $F $F --compare $F $F"; do
+  RC=0
+  # shellcheck disable=SC2086  # the words are the arguments
+  bash "$SURVEY" $args > "$T_TMP/out.txt" 2>&1 || RC=$?
+  offline_ok "modes '${args//$T_TMP\//}'"
+  t_eq "$RC" "1" "modes '${args//$T_TMP\//}': exit 1 (bad usage)"
+  t_grep '^usage: ' "$T_TMP/out.txt" "modes '${args//$T_TMP\//}': prints the usage"
+done
+
 # Remote collection body, run locally: tool probes must find binaries that
 # live only in an sbin dir (not in the ssh user's PATH).
 sed -n "/<<'REMOTE'/,/^REMOTE\$/p" "$SURVEY" | sed '1d;$d' > "$T_TMP/body.sh"

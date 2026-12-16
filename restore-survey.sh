@@ -146,17 +146,23 @@ survey_verdict() {
 
 # Everything below needs the host; parse arguments first so --compare (and
 # bad usage) never open a connection or source .env.
-mode=compare-live baseline_file="" cmp_base="" cmp_cur="" force=0
+# One mode flag at most (--baseline, --against, --compare), each once: with
+# "last one wins", --compare followed by --baseline went live. Two of them,
+# in any order, are bad usage, refused here, before anything is sourced.
+mode="" baseline_file="" cmp_base="" cmp_cur="" force=0
+set_mode() { [[ -z "$mode" ]] || usage; mode=$1; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --baseline) mode=baseline ;;
+    --baseline) set_mode baseline ;;
     --force)    force=1 ;;
-    --against)  [[ $# -ge 2 ]] || usage; baseline_file="$2"; shift ;;
-    --compare)  [[ $# -ge 3 ]] || usage; mode=offline; cmp_base="$2"; cmp_cur="$3"; shift 2 ;;
+    --against)  [[ $# -ge 2 ]] || usage; set_mode against; baseline_file="$2"; shift ;;
+    --compare)  [[ $# -ge 3 ]] || usage; set_mode offline; cmp_base="$2"; cmp_cur="$3"; shift 2 ;;
     *) usage ;;
   esac
   shift
 done
+# --against FILE is the live comparison, against FILE instead of the newest.
+if [[ -z "$mode" || "$mode" == against ]]; then mode=compare-live; fi
 
 # Offline: the comparison runs in a subshell and its status is the exit
 # status. An error inside it (bash abandons the whole compound command on an
