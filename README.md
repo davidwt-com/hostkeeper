@@ -159,8 +159,9 @@ For a host that was rebuilt, moved, or lost its disk. It restores from a
    phase `incomplete`) when it fails; when it passes, do not reboot or
    restart ssh until `services` has run. The etc phase likewise leaves the
    archive's ufw config out when its rules would not admit every ssh port,
-   and restores ufw's `before*.rules`/`after*.rules` only when they match
-   the host's own (anything else is listed for review by hand). Files the
+   and restores ufw's `before*.rules`/`after*.rules` and
+   `before.init`/`after.init` only when they match the host's own
+   (anything else is listed for review by hand). Files the
    new host has in `sshd_config.d/`, `sudoers.d/`, `ufw/`, `fail2ban/` or
    `cron.d/` that the archive lacks stay in force and are listed as "on
    this host only" (never deleted); in the first two they leave the phase

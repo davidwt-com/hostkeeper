@@ -278,13 +278,14 @@ Phases, in this order:
      `--client-addr` is missing, this run's `ssh/` paths are put back as
      they were before the phase and listed as refused, and the phase is
      `incomplete`; the rest stays restored.
-   - Firewall: `ufw/before.rules`, `after.rules`, `before6.rules` and
-     `after6.rules` are restored only when byte-identical to the host's
-     own copies. ufw loads them around the user rules, and a drop or jump
-     there can shut ssh out without naming its port. One that differs is
-     not written; it is listed for review by hand and the phase is
-     `incomplete`. The ufw gate then reads the host's own copies with the
-     archive's user rules.
+   - Firewall: `ufw/before.rules`, `after.rules`, `before6.rules`,
+     `after6.rules`, `before.init` and `after.init` are restored only when
+     byte-identical to the host's own copies. ufw loads the rules files
+     around the user rules, and runs the init scripts (when executable) at
+     every start; either can shut ssh out without naming its port. One
+     that differs, or that the host lacks, is not written; it is listed
+     for review by hand and the phase is `incomplete`. The ufw gate then
+     reads the host's own copies with the archive's user rules.
    - Files only the host has: for `ssh/sshd_config.d/`, `sudoers.d/`,
      `ufw/`, `fail2ban/` and `cron.d/`, the paths that exist on the host
      but not in the archive are listed under "on this host only, not in

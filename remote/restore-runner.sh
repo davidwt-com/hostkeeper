@@ -2078,7 +2078,7 @@ RR_ETC_ALLOW=(
 RR_ETC_REVIEW=()     # package-owned paths that differ: not copied, listed
 RR_ETC_UFW_REFUSED=()  # ufw paths not restored: their rules would not admit ssh
 RR_ETC_UFW_MSG=()    # the ufw gate's warning lines, for the preview
-RR_ETC_UFW_AROUND=() # ufw before/after rules not restored: they differ from the host's
+RR_ETC_UFW_AROUND=() # ufw before/after rules and init scripts not restored: they differ from the host's
 RR_ETC_HOSTONLY=()   # files in RR_ETC_HOSTONLY_DIRS the host has and the archive lacks
 # Allowlisted directories (relative to etc/) whose host-only files are listed;
 # in the first two, a host-only file also leaves the phase incomplete.
@@ -2205,16 +2205,20 @@ rr_etc_list() {
   # those from the stock rules (ufw-not-local itself ends in a plain DROP),
   # so the archive's before.rules, after.rules, before6.rules and
   # after6.rules are kept only when byte-identical to this host's (rr_same;
-  # copying them then changes at most mode and owner). One that differs, or
-  # that this host lacks, is left out (RR_ETC_UFW_AROUND, listed by
-  # rr_etc_preview) and the phase is incomplete; the gate then reads this
-  # host's own copies with the archive's user rules.
+  # copying them then changes at most mode and owner). The same holds for
+  # before.init and after.init: ufw-init runs them, when executable, at every
+  # ufw start and boot (ufw_start in ufw-init-functions), and as shell
+  # scripts they can add any rule. One that differs, or that this host
+  # lacks, is left out (RR_ETC_UFW_AROUND, listed by rr_etc_preview) and the
+  # phase is incomplete; the gate then reads this host's own copies with the
+  # archive's user rules.
   RR_ETC_UFW_REFUSED=() RR_ETC_UFW_MSG=() RR_ETC_UFW_AROUND=()
   local ufwchg=0
   local -a rest=()
   for p in "${keep[@]}"; do
     case "$p" in
-      etc/ufw/before.rules|etc/ufw/after.rules|etc/ufw/before6.rules|etc/ufw/after6.rules)
+      etc/ufw/before.rules|etc/ufw/after.rules|etc/ufw/before6.rules|etc/ufw/after6.rules \
+      | etc/ufw/before.init|etc/ufw/after.init)
         if ! rr_same "$STAGE/$p" "$b/$p"; then RR_ETC_UFW_AROUND+=("$p"); continue; fi ;;
     esac
     rest+=("$p")
@@ -2222,7 +2226,7 @@ rr_etc_list() {
   keep=("${rest[@]}")
   rest=()
   if [[ ${#RR_ETC_UFW_AROUND[@]} -gt 0 ]]; then
-    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ufw before/after rules not restored (they differ from this host's)"
+    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ufw before/after files not restored (they differ from this host's)"
   fi
   for p in "${keep[@]}"; do
     if [[ "$p" == etc/ufw || "$p" == etc/ufw/* || "$p" == etc/default/ufw ]] \
@@ -2361,9 +2365,10 @@ rr_etc_preview() {
     done
   fi
   if [[ ${#RR_ETC_UFW_AROUND[@]} -gt 0 ]]; then
-    echo "  ufw: the archive's before/after rules differ from this host's. ufw loads them around its"
-    echo "       user rules, and a drop or jump there can shut ssh out without naming its port, so"
-    echo "       they are restored only when identical; this host's own stay. Compare by hand:"
+    echo "  ufw: the archive's before/after rules or init scripts differ from this host's. ufw loads"
+    echo "       them around its user rules (and runs before.init/after.init, when executable, at"
+    echo "       every start), and they can shut ssh out without naming its port, so they are"
+    echo "       restored only when identical; this host's own stay. Compare by hand:"
     for p in "${RR_ETC_UFW_AROUND[@]}"; do
       echo "  refused: $(rr_log_name "$p") (differs from this host's copy; review by hand)"
     done

@@ -305,7 +305,7 @@ for case in "source-only|-A ufw-before-input ! -s $BADDR -j DROP" \
   t_grep '^  refused: etc/ufw/before\.rules \(differs from this host' "$OUT" "$lb: listed as refused"
   t_nogrep '^  [>c.][^ ]* etc/ufw/before\.rules$' "$OUT" "$lb: not among the changes"
   t_eq "$(grep -c 'etc/ufw/before\.rules' <(section 'differs, not restored:' "$OUT"))" "0" "$lb: not listed twice"
-  t_grep '^etc: incomplete: .*ufw before/after rules not restored' "$OUT" "$lb: incomplete"
+  t_grep '^etc: incomplete: .*ufw before/after files not restored' "$OUT" "$lb: incomplete"
   t_file "$R/etc/ufw/user.rules" "$lb: user.rules restored (the gate passes with the host's before.rules)"
   t_nogrep "$FX_SENTINEL" "$OUT" "$lb: no file contents"
 done
@@ -320,7 +320,7 @@ rr "yes\n" "$ARC" etc
 t_grep '^  \.f[^ ]* etc/ufw/before\.rules$' "$OUT" "ufw before.rules identical: among the changes (attributes only)"
 t_eq "$(fr_stat %a "$R/etc/ufw/before.rules")" "600" "ufw before.rules identical: written"
 t_nogrep 'refused: etc/ufw' "$OUT" "ufw before.rules identical: nothing of ufw refused"
-t_nogrep 'ufw before/after rules not restored' "$OUT" "ufw before.rules identical: not incomplete for it"
+t_nogrep 'ufw before/after files not restored' "$OUT" "ufw before.rules identical: not incomplete for it"
 
 # The host has none: the archive's cannot be compared, so it is refused too.
 new_env ufw-before-nohost
@@ -330,6 +330,47 @@ ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
 rr "yes\n" "$ARC" etc
 t_nofile "$R/etc/ufw/after6.rules" "ufw after6.rules the host lacks: not written"
 t_grep '^  refused: etc/ufw/after6\.rules \(' "$OUT" "ufw after6.rules the host lacks: listed as refused"
+
+# ufw-init runs before.init and after.init (when executable) at every ufw
+# start and boot: shell scripts that can add any rule, so the same rule.
+for n in before after; do
+  new_env "ufw-$n-init"
+  _fx_file "$R/etc/ufw/$n.init" 640 '#!/bin/sh'
+  host0="$(sha256sum < "$R/etc/ufw/$n.init")"
+  mkdir -p "$E/ov/etc/ufw"
+  _fx_file "$E/ov/etc/ufw/$n.init" 750 "#!/bin/sh
+iptables -I INPUT -p tcp -j DROP"
+  ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
+  rr "yes\n" "$ARC" etc
+  t_eq "$(sha256sum < "$R/etc/ufw/$n.init")" "$host0" "ufw $n.init that differs: the host's stays"
+  t_grep "^  refused: etc/ufw/$n\\.init \\(differs from this host" "$OUT" "ufw $n.init that differs: listed as refused"
+  t_grep '^etc: incomplete: .*ufw before/after files not restored' "$OUT" "ufw $n.init that differs: incomplete"
+done
+# The host lacks it: refused, not written.
+new_env ufw-init-nohost
+mkdir -p "$E/ov/etc/ufw"
+_fx_file "$E/ov/etc/ufw/before.init" 750 '#!/bin/sh'
+ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
+rr "yes\n" "$ARC" etc
+t_nofile "$R/etc/ufw/before.init" "ufw before.init the host lacks: not written"
+t_grep '^  refused: etc/ufw/before\.init \(' "$OUT" "ufw before.init the host lacks: listed as refused"
+# Identical bytes: written (its mode with it).
+new_env ufw-init-same
+_fx_file "$R/etc/ufw/after.init" 640 '#!/bin/sh'
+mkdir -p "$E/ov/etc/ufw"
+_fx_file "$E/ov/etc/ufw/after.init" 600 '#!/bin/sh'
+ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
+rr "yes\n" "$ARC" etc
+t_eq "$(fr_stat %a "$R/etc/ufw/after.init")" "600" "ufw after.init identical: written"
+t_nogrep 'refused: etc/ufw' "$OUT" "ufw after.init identical: nothing of ufw refused"
+# The archive lacks it: the host's stays, nothing refused for it.
+new_env ufw-init-noarch
+_fx_file "$R/etc/ufw/before.init" 640 '#!/bin/sh'
+host0="$(sha256sum < "$R/etc/ufw/before.init")"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+t_eq "$(sha256sum < "$R/etc/ufw/before.init")" "$host0" "ufw before.init not in the archive: the host's stays"
+t_nogrep 'refused: etc/ufw/before\.init' "$OUT" "ufw before.init not in the archive: not refused"
 
 # --- files only the host has, in the allowlisted directories ------------------------
 #
