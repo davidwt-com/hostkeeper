@@ -173,6 +173,12 @@ case_ufw() {
   # limited is not admitted over IPv6, which is what ufw enforces too.
   t_grep "^Skipping unsupported IPv6 'limit' rule$" "$out" "ufw: ufw skips an IPv6 limit rule"
   t_nogrep '^(:|-A )ufw6-user-limit' "$out" "ufw: no ufw6-user-limit chain or rule is written"
+  # The IPv6-only allow the runner's warning suggests for a limited port.
+  ufw --dry-run allow from ::/0 to any port 22 proto tcp > "$T_TMP/ufw-v6only.txt" 2>&1
+  t_grep '^-A ufw6-user-input -p tcp --dport 22 -j ACCEPT$' "$T_TMP/ufw-v6only.txt" \
+    "ufw: the suggested 'allow from ::/0' writes an IPv6 ACCEPT for the port"
+  t_nogrep '^-A ufw-user-input .*--dport 22 ' "$T_TMP/ufw-v6only.txt" \
+    "ufw: ...and no IPv4 rule, so an IPv4 limit stays as it is"
 }
 
 # --- main: accounts, sbin, cron, etc, home, root as real root -----------------
@@ -354,12 +360,29 @@ case_sshd_bad() {
   leak_check
 }
 
+# pkg_versions: "<name> <version>" of every installed package.
+pkg_versions() { dpkg-query -W -f='${db:Status-Abbrev} ${Package} ${Version}\n' | awk '$1 == "ii" { print $2, $3 }' | LC_ALL=C sort; }
+
+# t_preview_covers <versions-before> <label>: every package the apply
+# installed or upgraded, other than the ones it was asked to install
+# (tree), was listed by the preview as "upgrade <name>" or
+# "depends + <name>".
+t_preview_covers() {
+  local n missing=()
+  while read -r n _; do
+    [[ "$n" == tree ]] && continue
+    grep -q -x -F -e "    upgrade $n" -e "    depends + $n" "$OUT" || missing+=("$n")
+  done < <(LC_ALL=C comm -13 <(printf '%s\n' "$1") <(pkg_versions))
+  t_eq "${missing[*]}" "" "$2"
+  echo "info: the preview listed $(grep -c -E '^    upgrade ' "$OUT") upgrade(s) and $(grep -c -E '^    depends \+ ' "$OUT") dependenc(ies)"
+}
+
 # net_ok: apt can reach the distribution's mirrors.
 net_ok() { timeout 180 apt-get update -qq > /dev/null 2>&1; }
 
 # --- apt: a real install from the archived selections --------------------------
 case_apt() {
-  local ov="$T_TMP/ov"
+  local ov="$T_TMP/ov" v0
   if ! net_ok; then
     echo "skipped: no network"
     return 0
@@ -367,8 +390,10 @@ case_apt() {
   mkdir -p "$ov"
   printf 'tree\t\t\t\t\tinstall\nbash\t\t\t\t\tinstall\nlinux-image-amd64\t\tinstall\n' > "$ov/pkg-selections.txt"
   ARC="$(fx_archive "$T_TMP/a" --overlay "$ov")"
+  v0="$(pkg_versions)"
   rr "yes\n" "$ARC" apt
   t_rc 0 "apt: exit 0"
+  t_preview_covers "$v0" "apt: every package the apply also upgraded or pulled in was in the preview"
   t_grep '^    tree$' "$OUT" "apt: tree is listed to install"
   t_nogrep '^    linux-image-amd64$' "$OUT" "apt: the kernel package is filtered out"
   t_eq "$(dpkg-query -W -f='${db:Status-Abbrev}' tree 2> /dev/null)" "ii " "apt: tree is installed for real"
@@ -421,13 +446,14 @@ case_projects() {
 # The archive says trixie (the fixture's os-release); this container runs
 # bookworm. Built here with the same fixture code as the trixie cases.
 case_cross() {
-  local ov="$T_TMP/ov" owned=/etc/logrotate.d/dpkg src0 own0 net=1
+  local ov="$T_TMP/ov" owned=/etc/logrotate.d/dpkg src0 own0 v0 net=1
   dpkg-query -S "$owned" > /dev/null 2>&1
   t_eq "$?" "0" "cross: precondition: $owned is package-owned here"
-  # For the report: how this release's packaging holds sshd_config (dpkg's
-  # file list, or ucf, which dpkg-query does not see).
-  echo "info: dpkg-query -S /etc/ssh/sshd_config: $(dpkg-query -S /etc/ssh/sshd_config 2>&1 | head -1)"
-  echo "info: ucf registry for /etc/ssh/sshd_config: $(grep -F ' /etc/ssh/sshd_config' /var/lib/ucf/registry 2> /dev/null || echo none)"
+  # sshd_config is package configuration that dpkg does not list: ucf holds it.
+  dpkg-query -S /etc/ssh/sshd_config > /dev/null 2>&1
+  t_eq "$?" "1" "cross: precondition: dpkg does not list /etc/ssh/sshd_config"
+  t_grep '^openssh-server[[:space:]]+/etc/ssh/sshd_config$' /var/lib/ucf/registry \
+    "cross: precondition: ucf has /etc/ssh/sshd_config registered"
   mkdir -p "$ov/etc/logrotate.d"
   printf '/var/log/dpkg.log {\n\tmonthly\n}\n# %s\n' "$FX_SENTINEL" > "$ov$owned"
   printf '/var/log/hk.log {\n\tweekly\n}\n# %s\n' "$FX_SENTINEL" > "$ov/etc/logrotate.d/hk-local"
@@ -435,10 +461,12 @@ case_cross() {
   printf 'tree\t\t\t\t\tinstall\nbash\t\t\t\t\tinstall\n' > "$ov/pkg-selections.txt"
   ARC="$(fx_archive "$T_TMP/a" --etc --debian-sources --overlay "$ov")"
   src0="$(sum_of /etc/apt/sources.list.d/debian.sources) $(sum_of /etc/apt/sources.list)"
-  own0="$(sum_of "$owned")"
+  own0="$(sum_of "$owned") $(sum_of /etc/ssh/sshd_config)"
 
   if net_ok; then
+    v0="$(pkg_versions)"
     rr "yes\n" "$ARC" apt
+    t_preview_covers "$v0" "cross apt: every package the apply also upgraded or pulled in was in the preview"
   else
     echo "skipped: no network (cross apt is previewed only)"
     net=0
@@ -458,7 +486,9 @@ case_cross() {
   t_rc 0 "cross etc: exit 0"
   awk '/^  review by hand:/ { f = 1; next } f && /^    / { print; next } { f = 0 }' "$OUT" > "$T_TMP/review"
   t_grep '^    etc/logrotate\.d/dpkg$' "$T_TMP/review" "cross etc: the package-owned file is listed under review by hand"
-  t_eq "$(sum_of "$owned")" "$own0" "cross etc: the package-owned file is not copied"
+  t_grep '^    etc/ssh/sshd_config$' "$T_TMP/review" "cross etc: the ucf-managed sshd_config is listed under review by hand"
+  t_eq "$(sum_of "$owned") $(sum_of /etc/ssh/sshd_config)" "$own0" \
+    "cross etc: neither the dpkg-owned file nor the ucf-managed sshd_config is copied"
   t_eq "$(sum_of /etc/logrotate.d/hk-local)" "$(member_sum etc/logrotate.d/hk-local)" \
     "cross etc: the operator's file beside it is restored"
   leak_check
