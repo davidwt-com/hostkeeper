@@ -900,6 +900,9 @@ ARC="$(fx_archive "$E/a" --etc)"
 rr "yes\n" "$ARC" etc
 t_eq "$RC" "0" "hold: etc applied"
 t_grep 'archive' "$R/etc/ssh/sshd_config" "hold: etc restored sshd_config"
+PRE="$(ls -d "$B"/pre-restore/*/ | tail -1)"
+t_eq "$(cat "$PRE/archive" 2>/dev/null)" "$FX_NAME" "hold: the run records which archive it restores"
+t_eq "$(fr_stat '%a' "$PRE/archive" 2>/dev/null)" "600" "hold: that record is root-only (0600)"
 ssh1="$(tree_state "$R/etc/ssh")"
 STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
 t_eq "$RC" "0" "hold, no ok: exit 0 (the run goes on)"

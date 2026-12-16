@@ -439,6 +439,19 @@ rr_snapshot() {
     | (cd "${ROOT%/}/" && xargs -0 -r stat --printf '%n\0%a\0%u\0%g\0%.9Y\0' -- 2> /dev/null) || true
 }
 
+# rr_pre_dir [<sub>]: make $PRE_DIR (and $PRE_DIR/<sub>) before a phase first
+# writes into it, and record there, once, which archive this run restores:
+# $PRE_DIR/archive, the bare archive name (0600; the directory is root-only
+# too). rr_ssh_revert takes only the records of runs for the same archive, so
+# a run for an older archive cannot hand it an older /etc/ssh.
+rr_pre_dir() {
+  mkdir -p -- "$PRE_DIR${1:+/$1}" || return 1
+  if [[ ! -f "$PRE_DIR/archive" ]]; then
+    printf '%s\n' "$ARC_NAME" > "$PRE_DIR/archive" || return 1
+    chmod 600 -- "$PRE_DIR/archive" || return 1
+  fi
+}
+
 # rr_apply <phase> <list0> <src> <dst>: copy for real. Overwritten files go to
 # $PRE_DIR/<phase>/ (ROOT-relative); the itemized log is appended to
 # $PRE_DIR/<phase>.log. A path must be written by at most one rr_apply per
@@ -446,7 +459,7 @@ rr_snapshot() {
 rr_apply() {
   local phase=$1 list=$2 src=$3 dst=$4 rel
   rel="$(rr_rel "$dst")" || return 1
-  mkdir -p -- "$PRE_DIR/$phase" || return 1
+  rr_pre_dir "$phase" || return 1
   rr_snapshot "$list" "$rel" >> "$PRE_DIR/$phase.meta"
   rr_rsync --files-from="$list" \
     --backup --backup-dir="$PRE_DIR/$phase/$rel" \
@@ -908,6 +921,8 @@ rr_append_keys() {
   # computed again below, from the backup.
   if [[ -f "$b/$h/.ssh/$kf" ]]; then hostf="$b/$h/.ssh/$kf"; fi
   [[ -n "$(rr_new_keys "$hostf" "$src" lines)" ]] || return 0
+  # The phase log below may be the run's first write.
+  rr_pre_dir || return 1
   (
     tmp="" new="" owner="" bak=/dev/null tag=""
     trap 'if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi' EXIT
@@ -1885,7 +1900,7 @@ rr_accounts_preview() {
 # only once it has succeeded. No tool reads the operator's stdin.
 rr_accounts_apply() {
   local undo="$PRE_DIR/accounts.undo" rec n u g home shell newg
-  mkdir -p -- "$PRE_DIR" || return 1
+  rr_pre_dir || return 1
   : >> "$undo" || return 1
   for rec in "${RR_ACC_NEW[@]}"; do
     read -r n u g home shell newg <<< "$rec"
@@ -2941,7 +2956,7 @@ rr_projects_preview() {
 rr_projects_apply() {
   local p v mp list undo="$PRE_DIR/projects.volumes"
   RR_VOL_DONE=()
-  mkdir -p -- "$PRE_DIR" || return 1
+  rr_pre_dir || return 1
   : >> "$undo" || return 1
   for p in "${RR_PROJ[@]}"; do
     list="$WORK/proj.$p.files"
