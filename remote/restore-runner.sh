@@ -902,15 +902,17 @@ RR_APT_NEVER=('linux-image-*' 'linux-headers-*' 'linux-modules-*' 'grub*' 'shim*
               'netplan*' 'ifupdown*' 'network-manager*' 'qemu-guest-agent' 'open-vm-tools*')
 RR_APT_RW=""        # cross mode: rewritten copies of the third-party sources, under $WORK
 RR_APT_RWLIST=""    # NUL list of those copies (paths relative to RR_APT_RW)
-RR_APT_SEL=""       # the filtered selection list, fed to dpkg --set-selections
-RR_APT_TODO=()      # filtered packages the host does not have installed yet
+RR_APT_SEL=""       # the filtered selection list
+RR_APT_TODO=()      # filtered packages the host does not have in any state: the
+                    # only ones fed to dpkg --set-selections
 RR_APT_KEPT=()      # cross mode: the archive's distribution sources/keyrings, not restored
 RR_APT_REVIEW=()    # cross mode: package-owned config that differs: not copied, listed
 
 # rr_pkg_filter < dpkg --get-selections output: "<name> install" for every
 # install line, minus RR_APT_NEVER (matched against the name without its
 # :arch qualifier). deinstall, purge and hold lines, comments, and anything
-# that is not a package name are dropped: the phase only ever installs.
+# that is not a package name are dropped: the phase only asks for installs
+# (and dselect-upgrade runs with --no-remove; see rr_apt_apply).
 rr_pkg_filter() {
   local name state rest g
   while read -r name state rest || [[ -n "$name" ]]; do
@@ -927,26 +929,55 @@ rr_pkg_filter() {
 # rr_rewrite_codename <file> <old> <new>: print <file> with <old> replaced by
 # <new> wherever it is a whole token, bounded by the start or end of the
 # line, whitespace, / - : or ". So "trixie-security" and ".../trixie-backports/"
-# are rewritten and "trixieish" is not. In a deb822 *.sources file, Signed-By
-# lines and continuation lines are left alone: they hold a keyring path or an
-# inline key block, never a suite, and a key body must not be altered. The
-# names reach perl through the environment and are matched as literal text,
-# never as code or as a pattern.
+# are rewritten and "trixieish" is not. Keyring paths are never touched (a
+# renamed path names a file that does not exist):
+#   - deb822 *.sources: the Signed-By field, with all its continuation lines
+#     (a path, or an inline key block whose body must not be altered), is
+#     left alone; every other field is rewritten, folded continuation lines
+#     included (a "Suites: trixie" folded onto " trixie-updates" must not
+#     keep half the old release);
+#   - one-line entries: the [options] block (signed-by=...) is left alone.
+# The names reach perl through the environment and are matched as literal
+# text, never as code or as a pattern.
 rr_rewrite_codename() {
   local deb822=""
   if [[ "$1" == *.sources ]]; then deb822=1; fi
   RR_OLD=$2 RR_NEW=$3 RR_DEB822=$deb822 perl -pe '
-    BEGIN { $o = $ENV{RR_OLD}; $n = $ENV{RR_NEW}; $d = $ENV{RR_DEB822} }
-    next if $o eq "" || ($d && (/^[ \t]/ || /^signed-by:/i));
+    BEGIN { $o = $ENV{RR_OLD}; $n = $ENV{RR_NEW}; $d = $ENV{RR_DEB822}; $f = "" }
+    next if $o eq "";
+    if ($d) {
+      if (/^\s*$/) { $f = "" }                       # paragraph break
+      elsif (/^[ \t]/) { next if $f eq "signed-by" } # continuation of field $f
+      elsif (/^([^\s#:][^:]*):/) { $f = lc $1; next if $f eq "signed-by" }
+    } elsif (/^(\s*deb(?:-src)?\s+\[[^\]]*\])(.*)$/s) {
+      my ($opt, $rest) = ($1, $2);
+      $rest =~ s{(?<![^\s/:"-])\Q$o\E(?![^\s/:"-])}{$n}g;
+      $_ = $opt . $rest;
+      next;
+    }
     s{(?<![^\s/:"-])\Q$o\E(?![^\s/:"-])}{$n}g;' -- "$1"
 }
 
 # rr_apt_uris <file>: the repository URIs a sources file names: the URI of
 # each deb/deb-src line (after any [options] block), or every word of a
-# deb822 URIs field.
+# deb822 URIs field, folded continuation lines included.
 rr_apt_uris() {
   if [[ "$1" == *.sources ]]; then
-    awk 'tolower($0) ~ /^uris:/ { sub(/^[^:]*:/, ""); for (i = 1; i <= NF; i++) print $i }' "$1"
+    awk '
+      /^[ \t]*$/ { f = ""; next }
+      /^#/ { next }
+      /^[ \t]/ { if (f == "uris") for (i = 1; i <= NF; i++) print $i; next }
+      {
+        f = ""
+        if (match($0, /^[^:]+:/)) {
+          f = tolower(substr($0, 1, RLENGTH - 1))
+          if (f == "uris") {
+            s = substr($0, RLENGTH + 1)
+            k = split(s, w, /[ \t]+/)
+            for (i = 1; i <= k; i++) if (w[i] != "") print w[i]
+          }
+        }
+      }' "$1"
   else
     awk '$1 == "deb" || $1 == "deb-src" {
            i = 2
@@ -1006,19 +1037,25 @@ rr_apt_rewrite_copy() {
   printf '%s\0' "$p" >> "$RR_APT_RWLIST"
 }
 
-# rr_apt_installed: the names (without :arch) the host's dpkg selections
-# mark install or hold.
-rr_apt_installed() {
-  dpkg --get-selections < /dev/null \
-    | awk '$2 == "install" || $2 == "hold" { n = $1; sub(/:.*/, "", n); print n }'
+# rr_apt_host_sel: "<name> <state>" for every package the host's dpkg knows
+# (names without :arch). Without a pattern, --get-selections leaves out
+# packages that are not installed.
+rr_apt_host_sel() {
+  dpkg --get-selections < /dev/null | awk 'NF >= 2 { n = $1; sub(/:.*/, "", n); print n, $2 }'
 }
 
-# rr_apt_missing <installed-file>: the filtered packages not in it. (Keyed
-# on FILENAME, not NR == FNR: an empty installed-file must not swallow the
-# selection list.)
+# rr_apt_missing <host-sel-file> <absent|deselected>: filtered packages that
+# the host does not have in any state (absent), or has in a state other than
+# install or hold (deselected: removed with its config left). (Keyed on
+# FILENAME, not NR == FNR: an empty host file must not swallow the list.)
 rr_apt_missing() {
-  awk 'FILENAME == ARGV[1] { have[$1] = 1; next } { n = $1; sub(/:.*/, "", n); if (!(n in have)) print $1 }' \
-    "$1" "$RR_APT_SEL"
+  awk -v m="$2" '
+    FILENAME == ARGV[1] { st[$1] = $2; next }
+    {
+      n = $1; sub(/:.*/, "", n)
+      if (m == "absent" && !(n in st)) print $1
+      if (m == "deselected" && (n in st) && st[n] != "install" && st[n] != "hold") print $1
+    }' "$1" "$RR_APT_SEL"
 }
 
 # rr_apt_list: the apt config paths to restore, through rsync from staging.
@@ -1030,7 +1067,9 @@ rr_apt_missing() {
 #     rr_apt_apply); an apt.conf.d/ or preferences.d/ file that differs and
 #     is package-owned on this host is dropped and listed for review, as the
 #     etc phase does. If dpkg cannot answer, the phase is refused.
-# Also computes the filtered selection list and what of it is not installed.
+# Also computes the filtered selection list and, from it, the packages to
+# install: those the host does not have in any state. A package the host
+# already has (installed, on hold, or removed) keeps the host's selection.
 # Messages go to stderr: stdout is the list.
 rr_apt_list() {
   local p own
@@ -1044,11 +1083,11 @@ rr_apt_list() {
   fi
 
   rr_pkg_filter < "$STAGE/pkg-selections.txt" > "$RR_APT_SEL" || return 1
-  if ! rr_apt_installed > "$WORK/apt.installed"; then
+  if ! rr_apt_host_sel > "$WORK/apt.host"; then
     echo "apt: dpkg --get-selections FAILED; refusing the phase (nothing written)" >&2
     return 1
   fi
-  mapfile -t RR_APT_TODO < <(rr_apt_missing "$WORK/apt.installed")
+  mapfile -t RR_APT_TODO < <(rr_apt_missing "$WORK/apt.host" absent)
 
   while IFS= read -r -d '' p; do
     if [[ "$MODE" == cross && ! ( -d "$STAGE/$p" && ! -L "$STAGE/$p" ) ]]; then
@@ -1217,20 +1256,29 @@ rr_apt_drop_failed() {
 # rollback covers them), then apt-get update (in cross mode a rewritten
 # repository that fails is taken back on its own and update runs again),
 # apt's package list merged into dpkg's (without it --set-selections drops
-# packages this fresh system has never seen), the filtered selections, and
-# dselect-upgrade. dpkg --clear-selections is never run, and only install
-# lines are fed in, so this only ever installs. Nothing reads the operator's
-# stdin. A conffile the phase restored before its package was installed
+# packages this fresh system has never seen), an install selection for each
+# package the host does not have yet (RR_APT_TODO; a host package's
+# selection, a hold included, is never touched), and dselect-upgrade.
+# dpkg --clear-selections is never run. dselect-upgrade would remove a host
+# package that conflicts with an archived one (another MTA, resolvconf vs
+# systemd-resolved, a renamed package across releases), and -y would let it:
+# --no-remove makes apt abort instead, so the phase fails and rolls back
+# rather than remove anything. Nothing reads the operator's stdin. A
+# conffile the phase restored before its package was installed
 # (apt.conf.d/50unattended-upgrades) would make dpkg prompt: confold keeps
 # the restored one, confdef takes the default where there is one.
 rr_apt_apply() {
-  local out="$WORK/apt-update.out"
+  local out="$WORK/apt-update.out" todo="$WORK/apt.todo"
   if [[ -s "$RR_APT_RWLIST" ]]; then rr_apply apt "$RR_APT_RWLIST" "$RR_APT_RW" "$ROOT" || return 1; fi
   if ! rr_apt_update "$out"; then
     if [[ "$MODE" != cross ]] || ! rr_apt_drop_failed "$out" || ! rr_apt_update "$out"; then
       echo "apt: apt-get update FAILED; nothing was installed" >&2
       return 1
     fi
+  fi
+  if [[ ${#RR_APT_TODO[@]} -eq 0 ]]; then
+    echo "apt: no packages to install"
+    return 0
   fi
   echo "apt: apt-cache dumpavail | dpkg --merge-avail"
   if ! apt-cache dumpavail < /dev/null > "$WORK/apt.avail"; then
@@ -1242,14 +1290,18 @@ rr_apt_apply() {
     return 1
   fi
   rm -f -- "$WORK/apt.avail"
-  if ! dpkg --set-selections < "$RR_APT_SEL"; then
+  printf '%s install\n' "${RR_APT_TODO[@]}" > "$todo" || return 1
+  if ! dpkg --set-selections < "$todo"; then
     echo "apt: dpkg --set-selections FAILED; nothing was installed" >&2
     return 1
   fi
-  echo "apt: apt-get -y dselect-upgrade"
-  if ! DEBIAN_FRONTEND=noninteractive apt-get -y dselect-upgrade \
+  echo "apt: apt-get -y dselect-upgrade --no-remove"
+  if ! DEBIAN_FRONTEND=noninteractive apt-get -y dselect-upgrade --no-remove \
          -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold < /dev/null; then
-    echo "apt: apt-get dselect-upgrade FAILED; packages it installed stay installed" >&2
+    echo "apt: apt-get dselect-upgrade FAILED; packages it installed stay installed." >&2
+    echo "     It never removes a package (--no-remove): if apt said packages would have" >&2
+    echo "     to be removed, an archived package conflicts with one on this host;" >&2
+    echo "     settle that by hand, then run the apt phase again." >&2
     return 1
   fi
 }
@@ -1258,15 +1310,20 @@ rr_apt_apply() {
 # by name as unavailable (no candidate on this release, or its repository
 # was rolled back). Unavailable packages are reported, not a failure.
 rr_apt_check() {
-  local -a missing=()
-  if ! rr_apt_installed > "$WORK/apt.installed"; then
+  local -a missing=() kept=()
+  if ! rr_apt_host_sel > "$WORK/apt.host"; then
     echo "apt: check FAILED: dpkg --get-selections" >&2
     return 1
   fi
-  mapfile -t missing < <(rr_apt_missing "$WORK/apt.installed")
+  mapfile -t missing < <(rr_apt_missing "$WORK/apt.host" absent)
+  mapfile -t kept < <(rr_apt_missing "$WORK/apt.host" deselected)
   if [[ ${#missing[@]} -gt 0 ]]; then
     echo "  unavailable: (from the archive's list, not installed: apt has no candidate for them here)"
     printf '    %s\n' "${missing[@]}"
+  fi
+  if [[ ${#kept[@]} -gt 0 ]]; then
+    echo "  left as this host has it: (in the archive's list, deselected on this host; not changed)"
+    printf '    %s\n' "${kept[@]}"
   fi
   return 0
 }

@@ -122,6 +122,43 @@ t_eq "$got" "deb http://x/ c main" "rewrite: the old name is literal text, not a
 got="$( source "$RUNNER"; printf 'deb http://x/ axb main\n' > "$T_TMP/dot.list"; rr_rewrite_codename "$T_TMP/dot.list" a.b c )"
 t_eq "$got" "deb http://x/ axb main" "rewrite: a . in the old name matches only a ."
 
+# A folded deb822 field is rewritten whole; only Signed-By (and its
+# continuation lines) is left alone, and a blank line ends a field.
+printf '%s\n' 'Types: deb' 'URIs: https://x.example/apt' 'Suites: trixie' ' trixie-updates' \
+  'Signed-By:' ' -----BEGIN PGP PUBLIC KEY BLOCK-----' ' trixie key line' '' \
+  'Suites:' ' trixie-security' > "$T_TMP/fold.sources"
+got="$( source "$RUNNER"; rr_rewrite_codename "$T_TMP/fold.sources" trixie forky )"
+t_eq "$got" 'Types: deb
+URIs: https://x.example/apt
+Suites: forky
+ forky-updates
+Signed-By:
+ -----BEGIN PGP PUBLIC KEY BLOCK-----
+ trixie key line
+
+Suites:
+ forky-security' "rewrite: folded Suites lines rewritten; Signed-By block untouched"
+
+# One-line entries: the [options] block (a keyring path) is never touched.
+printf '%s\n' 'deb [signed-by=/etc/apt/keyrings/trixie-repo.gpg arch=amd64] https://x.example/trixie/ trixie main' \
+  'deb-src [ signed-by=/k/trixie.gpg ] https://x.example/ trixie-security main' > "$T_TMP/opts.list"
+got="$( source "$RUNNER"; rr_rewrite_codename "$T_TMP/opts.list" trixie forky )"
+t_eq "$got" 'deb [signed-by=/etc/apt/keyrings/trixie-repo.gpg arch=amd64] https://x.example/forky/ forky main
+deb-src [ signed-by=/k/trixie.gpg ] https://x.example/ forky-security main' \
+  "rewrite: one-line [signed-by=...] path untouched, the rest rewritten"
+
+# --- rr_apt_uris / distribution detection: folded URIs ------------------------------
+
+printf '%s\n' '# x' 'Types: deb' 'URIs:' ' https://repo.example.net/apt' ' http://deb.debian.org/debian' \
+  'Suites: trixie' > "$T_TMP/fold-uris.sources"
+got="$( source "$RUNNER"; rr_apt_uris "$T_TMP/fold-uris.sources" )"
+t_eq "$got" "https://repo.example.net/apt
+http://deb.debian.org/debian" "uris: a folded URIs field is read in full"
+mkdir -p "$T_TMP/st/etc/apt/sources.list.d"
+cp "$T_TMP/fold-uris.sources" "$T_TMP/st/etc/apt/sources.list.d/mixed.sources"
+got="$( source "$RUNNER"; STAGE="$T_TMP/st"; if rr_apt_distro_source etc/apt/sources.list.d/mixed.sources; then echo distro; else echo third; fi )"
+t_eq "$got" "distro" "distribution detection: a debian.org host on a folded URIs line counts"
+
 # --- normal mode, yes ----------------------------------------------------------------
 
 new_env normal
@@ -145,8 +182,9 @@ dpkg --set-selections
 apt-get -y dselect-upgrade
 dpkg --get-selections" "normal: update, dumpavail, merge-avail, set-selections, dselect-upgrade, in order"
 t_nogrep 'clear-selections' "$CALLS" "normal: dpkg --clear-selections never run"
-t_eq "$(cat "$SETSEL")" "curl install
-docker-ce install" "normal: set-selections input is exactly the filtered list"
+t_eq "$(cat "$SETSEL")" "docker-ce install" \
+  "normal: set-selections input is the filtered list minus what the host already has"
+t_grep '^apt-get -y dselect-upgrade --no-remove( |$)' "$CALLS" "normal: dselect-upgrade never removes (--no-remove)"
 t_grep '^Package: stub-package$' "$MERGE" "normal: merge-avail fed apt-cache dumpavail's output"
 
 pre="$(awk '/apply this phase/ { exit } { print }' "$OUT")"
@@ -172,6 +210,38 @@ ARC="$(fx_archive "$E/a" --apt)"
 STUB_INSTALLED="$E/installed.txt" rr "no\n" "$ARC" apt
 t_eq "$(section 'packages to install' "$OUT")" "    curl
     docker-ce" "preview, nothing installed: the whole filtered list"
+
+# A host package on hold that the archive lists as install keeps its hold:
+# no selection line is fed for it (nor for one the host removed).
+new_env hold
+printf '%s\n' 'curl hold' 'docker-ce deinstall' > "$E/installed.txt"
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_INSTALLED="$E/installed.txt" rr "yes\n" "$ARC" apt
+t_eq "$RC" "0" "hold: exit 0"
+t_grep 'apt: no packages to install' "$OUT" "hold: nothing to install"
+t_nofile "$SETSEL" "hold: no selection fed at all (curl stays on hold)"
+t_nogrep 'dselect-upgrade' "$CALLS" "hold: dselect-upgrade not run"
+t_eq "$(section 'packages to install' "$OUT")" "" "hold: preview lists neither"
+t_eq "$(section 'unavailable:' "$OUT")" "" "hold: the held package is not unavailable"
+t_eq "$(section 'left as this host has it' "$OUT")" "    docker-ce" "hold: the host-removed package is listed as left alone"
+
+new_env hold2
+printf '%s\n' 'curl hold' > "$E/installed.txt"
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_INSTALLED="$E/installed.txt" rr "yes\n" "$ARC" apt
+t_eq "$(cat "$SETSEL")" "docker-ce install" "hold: only the absent package is fed; the held one is not"
+
+# --- dselect-upgrade would remove a host package: abort, roll back ----------------
+
+new_env remove
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_APT_NEEDS_REMOVE=host-mta rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "removal needed: exit 2"
+t_nogrep 'Removing host-mta' "$OUT" "removal needed: nothing removed"
+t_grep 'never removes a package' "$OUT" "removal needed: says why"
+t_grep 'rolled back' "$OUT" "removal needed: rolled back"
+t_eq "$(tree_state "$R")" "$before" "removal needed: target identical to before"
 
 # --- answered no: nothing runs ---------------------------------------------------------
 
@@ -249,7 +319,8 @@ t_eq "$kept" "    etc/apt/sources.list
     etc/apt/sources.list.d/debian.sources
     etc/apt/sources.list.d/security.list
     etc/apt/trusted.gpg.d/debian-archive-trixie-automatic.asc" "cross preview: the archive's distribution sources and keyring listed as kept"
-t_grep '^apt-get -y .*dselect-upgrade' "$CALLS" "cross: packages installed"
+t_grep 'apt: no packages to install' "$OUT" "cross: everything already installed: nothing fed to dpkg"
+t_nogrep 'dselect-upgrade' "$CALLS" "cross: everything already installed: dselect-upgrade not run"
 
 # Again: the rewritten copies compare equal, so nothing is left to do.
 ARC="$(fx_archive "$E/a2" --apt --codename trixie)"

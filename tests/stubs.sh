@@ -41,6 +41,10 @@
 #                         still named in $ROOT/etc/apt/sources.list or a file
 #                         in sources.list.d/ (as real apt: removing the source
 #                         removes the error)
+#   STUB_APT_NEEDS_REMOVE  a package name: `apt-get ... dselect-upgrade` must
+#                         remove it to proceed. With --no-remove it aborts as
+#                         real apt does (E: line, exit 100); without, it
+#                         prints "Removing <name> ..." and succeeds
 #   STUB_INSTALLED        file of package names (or "name state" lines) that
 #                         `dpkg --get-selections` reports
 #   STUB_DOCKER_INUSE     whitespace-separated volume names that
@@ -148,6 +152,13 @@ case "$name" in
                  | grep -qF -- "$STUB_APT_FAIL_URL"; }; then
       echo "E: The repository '${STUB_APT_FAIL_URL} stub Release' does not have a Release file." >&2
       exit 100
+    fi
+    if [[ " $* " == *" dselect-upgrade "* && -n "${STUB_APT_NEEDS_REMOVE:-}" ]]; then
+      if [[ " $* " == *" --no-remove "* ]]; then
+        echo "E: Packages need to be removed but remove is disabled." >&2
+        exit 100
+      fi
+      echo "Removing ${STUB_APT_NEEDS_REMOVE} ..."
     fi
     exit 0
     ;;
