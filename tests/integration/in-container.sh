@@ -379,22 +379,39 @@ case_apt() {
   leak_check
 }
 
-# --- projects: volume data as real root, into a --root tree ---------------------
+# --- projects: project files and volume data as real root, on the live / -----
 #
-# The docker stub keeps volumes under $ROOT and refuses ROOT=/, so this one
-# phase runs with --root.
+# Like every other case, no --root: project files go to the live /root/app.
+# Volumes are where the docker stub says they are, which the runner asks it
+# for. The stub keeps them under $ROOT and refuses ROOT unset or /, so the
+# docker on PATH here is a wrapper that hands the stub ROOT=/target (only
+# the stub sees it; the runner's ROOT stays /).
 case_projects() {
-  local r=/target vols=/target/var/lib/docker/volumes
-  mkdir -p "$r/etc" "$vols"
-  cp /etc/os-release "$r/etc/os-release"
+  local t=/target vols=/target/var/lib/docker/volumes before
+  mkdir -p "$vols"
+  rm -f "$BIN/docker"
+  printf '#!/bin/sh\nexec env ROOT=%s %s "$@"\n' "$t" "$T_TMP/stubs/docker" > "$BIN/docker"
+  chmod 755 "$BIN/docker"
   ARC="$(fx_archive "$T_TMP/a" --project-volume p_data)"
-  ROOT="$r" rr "yes\n" --root "$r" "$ARC" projects
+
+  # check forced to fail: the project files and the new volume are undone.
+  before="$(manifest /root "$t")"
+  RR_TEST_FAIL_CHECK=projects rr "yes\n" "$ARC" projects
+  t_rc 2 "projects rollback: exit 2"
+  t_grep '^projects: rolled back' "$OUT" "projects rollback: rolled back"
+  t_eq "$(manifest /root "$t")" "$before" "projects rollback: /root and the volume tree identical"
+
+  rr "yes\n" "$ARC" projects
   t_rc 0 "projects: exit 0"
   t_grep '^projects: done' "$OUT" "projects: done"
+  t_eq "$(head -1 /root/app/docker-compose.yml 2> /dev/null)" "services: {}" "projects: the compose file restored to the live /root/app"
+  t_eq "$(stat -c '%a %u' /root/app/conf)" "750 0" "projects: the bind-mounted dir gets its archived mode"
+  t_eq "$(stat -c '%a %u' /root)" "700 0" "projects: /root keeps 0700"
   t_eq "$(stat -c '%a' "$vols/p_data/_data")" "700" "projects: the volume root gets the archived mode"
   t_eq "$(stat -c '%u:%g' "$vols/p_data/_data/db.dat")" "999:999" "projects: volume data keeps the archived numeric owner"
-  t_eq "$(stat -c '%a %u' "$r/root/app/conf")" "750 0" "projects: the bind-mounted dir gets its archived mode"
-  ROOT="$r" rr "" --root "$r" "$ARC" projects
+  t_eq "$(head -1 "$vols/p_data/_data/data.txt" 2> /dev/null)" "volume p_data data" "projects: the volume's file restored"
+  t_nofile "$B/app" "projects: the nested project archive is not restored into the live backup root"
+  rr "" "$ARC" projects
   t_grep '^projects: already done$' "$OUT" "projects re-run: already done"
   leak_check
 }
@@ -407,6 +424,10 @@ case_cross() {
   local ov="$T_TMP/ov" owned=/etc/logrotate.d/dpkg src0 own0 net=1
   dpkg-query -S "$owned" > /dev/null 2>&1
   t_eq "$?" "0" "cross: precondition: $owned is package-owned here"
+  # For the report: how this release's packaging holds sshd_config (dpkg's
+  # file list, or ucf, which dpkg-query does not see).
+  echo "info: dpkg-query -S /etc/ssh/sshd_config: $(dpkg-query -S /etc/ssh/sshd_config 2>&1 | head -1)"
+  echo "info: ucf registry for /etc/ssh/sshd_config: $(grep -F ' /etc/ssh/sshd_config' /var/lib/ucf/registry 2> /dev/null || echo none)"
   mkdir -p "$ov/etc/logrotate.d"
   printf '/var/log/dpkg.log {\n\tmonthly\n}\n# %s\n' "$FX_SENTINEL" > "$ov$owned"
   printf '/var/log/hk.log {\n\tweekly\n}\n# %s\n' "$FX_SENTINEL" > "$ov/etc/logrotate.d/hk-local"
