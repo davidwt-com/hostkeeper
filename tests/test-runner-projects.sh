@@ -1046,6 +1046,37 @@ t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "hold, sshd down: /etc/ssh identical t
 t_nogrep '\(above\)' "$OUT" "hold, sshd down: no pointer to hidden output"
 t_grep 'ssh is not running, so it is started on the pre-restore configuration' "$OUT" "hold, sshd down: says it skips the firewall check, as sshd is down"
 
+# sshd down and the pre-restore configuration failing sshd -t: the files go
+# back as the restore wrote them, without claiming sshd runs them.
+new_env hold-ssh-down-t --etc
+rules 22
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+STUB_SSHD_T_FAIL_WHEN="# fresh" STUB_SYSTEMCTL_FAIL_ONCE="restart ssh" STUB_SYSTEMCTL_SINCE=$SINCE \
+  rr "yes\nno\n" "$ARC" services
+t_grep 'sshd -t FAILED on the pre-restore configuration' "$OUT" "hold, sshd down, sshd -t fails: says so"
+t_nogrep 'as it runs now' "$OUT" "hold, sshd down, sshd -t fails: no claim that sshd runs the files"
+t_grep 'left as the restore wrote it .*sshd is not' "$OUT" "hold, sshd down, sshd -t fails: says sshd is not running"
+
+# sshd running but its listener not seen at the revert (ss shows none from
+# then on): the firewall check reads the configured ports only, so ssh is
+# still restarted. The first run counts the ss calls up to the hold.
+new_env hold-nolisten --etc
+rules 22
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+n_ss="$(grep -c '^ss ' "$CALLS")"
+new_env hold-nolisten2 --etc
+rules 22
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+STUB_SS_LATER="$((n_ss + 1)) none" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "2" "hold, no listener seen at the revert: ssh restarted (configured ports checked)"
+t_grep 'services: ssh restarted on its pre-restore configuration' "$OUT" "hold, no listener seen at the revert: ssh put back"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "hold, no listener seen at the revert: /etc/ssh identical to before the restore"
+
 # After the hold, ok or not, the run's own signal handling is back
 # (rr_stage's: an interrupt ends the run with 130, a hangup 129, a TERM 143).
 for ans in ok no; do

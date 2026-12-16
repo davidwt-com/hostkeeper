@@ -3872,7 +3872,12 @@ rr_ssh_revert() {
   if [[ -n "$why" ]]; then
     RR_SSH_REVERT_WHY=$why
     if rr_ssh_unsnap; then
-      echo "services: /etc/ssh left as it runs now (the restored configuration), from $PRE_DIR/hold-ssh/."
+      if systemctl is-active --quiet ssh; then
+        echo "services: /etc/ssh left as it runs now (the restored configuration), from $PRE_DIR/hold-ssh/."
+      else
+        echo "services: /etc/ssh left as the restore wrote it (the restored configuration; sshd is not"
+        echo "     running), from $PRE_DIR/hold-ssh/."
+      fi
       echo "     The restored configuration stays in effect across a reboot."
     else
       echo "services: could NOT put /etc/ssh back as sshd runs it now; the copy is under $PRE_DIR/hold-ssh/ssh/."
