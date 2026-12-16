@@ -1346,6 +1346,356 @@ rr_phase_apt() {
   rr_run_phase apt
 }
 
+# --- accounts ----------------------------------------------------------------
+#
+# The archive's passwd/group/shadow are never restored as files: missing human
+# accounts are created through the account tools, and existing accounts only
+# gain their archived supplementary groups. Both sides are read from files
+# ($STAGE/etc and $ROOT/etc), never through getent. The tools themselves
+# always act on this host's own databases: --root is a test seam (the tests
+# put stubs that write under ROOT first on PATH), not a way to aim the real
+# tools elsewhere.
+#
+# Rollback: the engine's rr_rollback only undoes files, so this phase keeps
+# its own record, $PRE_DIR/accounts.undo ("group G", "user U", "member U G",
+# names only), written after each step succeeds. rr_accounts_rolledback
+# replays it newest first: gpasswd -d, userdel, groupdel.
+
+# Human accounts: the UIDs Debian's adduser gives people (FIRST_UID to
+# LAST_UID). System accounts and nobody (65534) are never touched.
+RR_ACC_UID_MIN=1000
+RR_ACC_UID_MAX=59999
+# Names from the archive are untrusted input: only names matching this reach
+# an account tool. No leading "-" (it would read as an option), no ":",
+# blank, glob or control character.
+RR_ACC_NAME_RE='^[a-z_][a-z0-9_-]{0,31}$'
+RR_ACC_NUM_RE='^(0|[1-9][0-9]{0,9})$'
+RR_ACC_PATH_RE='^/[A-Za-z0-9._+/-]*$'
+
+# The plan rr_accounts_preview builds and apply and check carry out (the
+# fields are validated, so blank-separated is safe):
+RR_ACC_NEW=()       # "name uid gid home shell newgroup" (newgroup "-": none)
+RR_ACC_ADD=()       # "user group": a supplementary membership to add
+RR_ACC_REFUSED=0    # archived human accounts refused with a listed reason
+
+# rr_accounts_host: the host's accounts and groups from ROOT's files:
+# RR_HU[name]=uid, RR_HUN[uid]=name, RR_HPG[name]=primary gid,
+# RR_HG[group]=gid, RR_HGN[gid]=group, RR_HGM[group]=",member,...,".
+rr_accounts_host() {
+  local b="${ROOT%/}" n p u g r
+  declare -gA RR_HU=() RR_HUN=() RR_HPG=() RR_HG=() RR_HGN=() RR_HGM=()
+  if [[ -f "$b/etc/passwd" ]]; then
+    while IFS=: read -r n p u g r || [[ -n "$n" ]]; do
+      [[ -n "$n" && -n "$u" ]] || continue
+      RR_HU[$n]=$u RR_HPG[$n]=$g
+      if [[ -z "${RR_HUN[$u]:-}" ]]; then RR_HUN[$u]=$n; fi
+    done < "$b/etc/passwd"
+  fi
+  if [[ -f "$b/etc/group" ]]; then
+    while IFS=: read -r n p g r || [[ -n "$n" ]]; do
+      [[ -n "$n" && -n "$g" ]] || continue
+      RR_HG[$n]=$g RR_HGM[$n]=",$r,"
+      if [[ -z "${RR_HGN[$g]:-}" ]]; then RR_HGN[$g]=$n; fi
+    done < "$b/etc/group"
+  fi
+  return 0
+}
+
+# rr_accounts_member <user> <group>: 0 when the host has <user> in <group>,
+# listed as a member or through its primary group.
+rr_accounts_member() {
+  [[ "${RR_HGM[$2]:-}" == *",$1,"* ]] && return 0
+  [[ -n "${RR_HPG[$1]:-}" && "${RR_HPG[$1]}" == "${RR_HG[$2]:-}" ]]
+}
+
+# rr_accounts_path_ok <path>: an absolute path of plain characters with no
+# ".." component (home and shell go to useradd as given).
+rr_accounts_path_ok() {
+  [[ "$1" =~ $RR_ACC_PATH_RE && "/$1/" != */../* ]]
+}
+
+# rr_accounts_has_hash <name>: 0 when the archived shadow holds a non-empty
+# hash for <name>. Only the answer leaves awk; the hash itself is never read
+# into the shell.
+rr_accounts_has_hash() {
+  local s="$STAGE/etc/shadow"
+  [[ -f "$s" && ! -L "$s" ]] || return 1
+  awk -F: -v n="$1" '$1 == n { f = ($2 != ""); exit } END { exit !f }' "$s"
+}
+
+# rr_accounts_sethash <name>: the archived hash goes from awk straight into
+# `chpasswd -e` on stdin, as "name:hash": never into argv, a shell variable,
+# the output or a file. No usable hash: nothing to do (useradd left the
+# account locked).
+rr_accounts_sethash() {
+  rr_accounts_has_hash "$1" || return 0
+  awk -F: -v n="$1" '$1 == n { print $1 ":" $2; exit }' "$STAGE/etc/shadow" | chpasswd -e
+}
+
+# rr_accounts_group_line <group>: the host's line for <group>; 1 if none.
+rr_accounts_group_line() {
+  awk -F: -v n="$1" '$1 == n { print; f = 1; exit } END { exit !f }' "${ROOT%/}/etc/group" 2> /dev/null
+}
+
+# rr_accounts_preview: plan and list the changes. Counted (PREVIEW_COUNT):
+#   group + <g> gid=<gid>        a missing primary group, created first
+#   account + <name> uid=<uid>   a missing account
+#   account <name> +group <g>    a supplementary group the host has
+# Listed, not counted: warnings (an existing account with another UID, a
+# primary GID that is another group here), skipped groups (not on this
+# host), notes (no hash: the account stays locked) and refusals. An invalid
+# name is refused by its line number and never printed.
+rr_accounts_preview() {
+  local pf="$STAGE/etc/passwd" gf="$STAGE/etc/group"
+  local line ln c n p u g gecos home shell pg newg
+  local -a names=() mem=()
+  local -A seen=()
+  RR_ACC_NEW=() RR_ACC_ADD=() RR_ACC_REFUSED=0
+  rr_accounts_host
+  # The archive's groups: RR_AGN[gid]=name, RR_AMEM[user]="group group ...".
+  declare -gA RR_AGN=() RR_AMEM=()
+  ln=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    ln=$((ln + 1))
+    IFS=: read -r n p g c <<< "$line"
+    [[ "$g" =~ $RR_ACC_NUM_RE ]] || continue
+    if [[ ! "$n" =~ $RR_ACC_NAME_RE ]]; then
+      if [[ -n "${c//,/}" ]]; then
+        echo "  refused: archived group line $ln: invalid group name; its memberships are not restored"
+      fi
+      continue
+    fi
+    if [[ -z "${RR_AGN[$g]:-}" ]]; then RR_AGN[$g]=$n; fi
+    IFS=, read -r -a mem <<< "$c"
+    for u in "${mem[@]}"; do
+      if [[ -n "$u" ]]; then RR_AMEM[$u]+="$n "; fi
+    done
+  done < "$gf"
+
+  ln=0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    ln=$((ln + 1))
+    IFS=: read -r n p u g gecos home shell <<< "$line"
+    [[ "$u" =~ $RR_ACC_NUM_RE ]] || continue
+    (( u >= RR_ACC_UID_MIN && u <= RR_ACC_UID_MAX )) || continue
+    if [[ ! "$n" =~ $RR_ACC_NAME_RE ]]; then
+      echo "  refused: archived account line $ln: invalid account name; not restored"
+      RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
+      continue
+    fi
+    c="${line//[^:]/}"
+    if (( ${#c} != 6 )) || [[ ! "$g" =~ $RR_ACC_NUM_RE ]] \
+       || ! rr_accounts_path_ok "$home" || ! rr_accounts_path_ok "$shell"; then
+      echo "  refused: $n: archived account line $ln is malformed (fields, gid, home or shell); not restored"
+      RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
+      continue
+    fi
+    if [[ -n "${seen[$n]:-}" ]]; then
+      echo "  refused: $n: archived account line $ln repeats the name; not restored"
+      continue
+    fi
+    seen[$n]=1
+
+    # Existing: UID, password and shell stay as they are; groups only.
+    if [[ -n "${RR_HU[$n]:-}" ]]; then
+      if [[ "${RR_HU[$n]}" != "$u" ]]; then
+        echo "  warn: $n exists with uid ${RR_HU[$n]}, archive has $u"
+      fi
+      names+=("$n")
+      continue
+    fi
+
+    if [[ -n "${RR_HUN[$u]:-}" ]]; then
+      echo "  refused: $n: uid $u is taken by ${RR_HUN[$u]} on this host; not created"
+      RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
+      continue
+    fi
+    # The primary group: used by GID if the host has it, else created first
+    # with the archive's name and GID.
+    pg="${RR_AGN[$g]:-}" newg=-
+    if [[ -n "${RR_HGN[$g]:-}" ]]; then
+      if [[ -n "$pg" && "${RR_HGN[$g]}" != "$pg" ]]; then
+        echo "  warn: $n: primary gid $g is group ${RR_HGN[$g]} on this host, archive has $pg"
+      fi
+    elif [[ -z "$pg" ]]; then
+      echo "  refused: $n: primary gid $g has no valid group in the archive; not created"
+      RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
+      continue
+    elif [[ -n "${RR_HG[$pg]:-}" ]]; then
+      echo "  refused: $n: primary group $pg exists here with gid ${RR_HG[$pg]}, archive has $g; not created"
+      RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
+      continue
+    else
+      newg=$pg
+      echo "  group + $pg gid=$g"
+      PREVIEW_COUNT=$((PREVIEW_COUNT + 1))
+      RR_HG[$pg]=$g RR_HGN[$g]=$pg RR_HGM[$pg]=",,"
+    fi
+    echo "  account + $n uid=$u"
+    PREVIEW_COUNT=$((PREVIEW_COUNT + 1))
+    if ! rr_accounts_has_hash "$n"; then
+      echo "  note: $n has no password hash in the archive; the account stays locked"
+    fi
+    RR_ACC_NEW+=("$n $u $g $home $shell $newg")
+    RR_HU[$n]=$u RR_HUN[$u]=$n RR_HPG[$n]=$g
+    names+=("$n")
+  done < "$pf"
+
+  # Memberships last, so a group this phase creates counts as present.
+  # Group names in RR_AMEM were validated (no blank or glob character).
+  for n in "${names[@]}"; do
+    for g in ${RR_AMEM[$n]:-}; do
+      if [[ -z "${RR_HG[$g]:-}" ]]; then
+        echo "  skip: $n +group $g (no such group on this host)"
+        continue
+      fi
+      rr_accounts_member "$n" "$g" && continue
+      echo "  account $n +group $g"
+      PREVIEW_COUNT=$((PREVIEW_COUNT + 1))
+      RR_ACC_ADD+=("$n $g")
+      RR_HGM[$g]+="$n,"
+    done
+  done
+  return 0
+}
+
+# rr_accounts_apply: carry out the plan. Every step is recorded for the undo
+# only once it has succeeded. No tool reads the operator's stdin.
+rr_accounts_apply() {
+  local undo="$PRE_DIR/accounts.undo" rec n u g home shell newg
+  mkdir -p -- "$PRE_DIR" || return 1
+  : >> "$undo" || return 1
+  for rec in "${RR_ACC_NEW[@]}"; do
+    read -r n u g home shell newg <<< "$rec"
+    if [[ "$newg" != - ]]; then
+      if ! groupadd -g "$g" "$newg" < /dev/null; then
+        echo "accounts: groupadd $newg FAILED" >&2
+        return 1
+      fi
+      echo "group $newg" >> "$undo"
+      echo "  group created: $newg gid=$g"
+    fi
+    if ! useradd -u "$u" -g "$g" -d "$home" -s "$shell" -M "$n" < /dev/null; then
+      echo "accounts: creating $n FAILED" >&2
+      return 1
+    fi
+    echo "user $n" >> "$undo"
+    echo "  account created: $n uid=$u"
+    if ! rr_accounts_sethash "$n"; then
+      echo "accounts: setting $n's password hash FAILED" >&2
+      return 1
+    fi
+  done
+  for rec in "${RR_ACC_ADD[@]}"; do
+    read -r n g <<< "$rec"
+    if ! usermod -aG "$g" "$n" < /dev/null; then
+      echo "accounts: adding $n to $g FAILED" >&2
+      return 1
+    fi
+    echo "member $n $g" >> "$undo"
+    echo "  group added: $n +$g"
+  done
+}
+
+# rr_accounts_check: every account this run created is on the host with the
+# archived UID, and every planned membership is in place. Accounts refused in
+# the preview (with their reason) are not counted against the check: one bad
+# archive line must not roll back every good account; they are named again.
+rr_accounts_check() {
+  local rec n u g home shell newg ok=0
+  rr_accounts_host
+  for rec in "${RR_ACC_NEW[@]}"; do
+    read -r n u g home shell newg <<< "$rec"
+    if [[ "${RR_HU[$n]:-}" != "$u" ]]; then
+      echo "accounts: check: $n is not on this host with uid $u" >&2
+      ok=1
+    fi
+  done
+  for rec in "${RR_ACC_ADD[@]}"; do
+    read -r n g <<< "$rec"
+    if ! rr_accounts_member "$n" "$g"; then
+      echo "accounts: check: $n is not in group $g" >&2
+      ok=1
+    fi
+  done
+  if (( RR_ACC_REFUSED > 0 )); then
+    echo "  not restored: $RR_ACC_REFUSED archived account(s) refused above"
+  fi
+  return $ok
+}
+
+# rr_accounts_undo_user <name> <created-group>: userdel <name>. With
+# USERGROUPS_ENAB (Debian's default) userdel also deletes the account's
+# same-named primary group when it has no members, even one that was on the
+# host before this run; such a group is put back with its GID. <created-group>
+# is non-empty when this run created that group (its own record removes it).
+rr_accounts_undo_user() {
+  local n=$1 made=$2 line="" x gid
+  if [[ -z "$made" ]]; then line="$(rr_accounts_group_line "$n")" || line=""; fi
+  if ! userdel "$n" < /dev/null; then
+    echo "accounts: undo FAILED: userdel $n" >&2
+    return 1
+  fi
+  if [[ -n "$line" ]] && ! rr_accounts_group_line "$n" > /dev/null; then
+    IFS=: read -r x x gid x <<< "$line"
+    echo "accounts: userdel also removed group $n, which was here before this run; putting it back (gid $gid)"
+    if ! groupadd -g "$gid" "$n" < /dev/null; then
+      echo "accounts: undo FAILED: groupadd -g $gid $n" >&2
+      return 1
+    fi
+  fi
+}
+
+# rr_accounts_rolledback: undo exactly what this run's records say, newest
+# first, so memberships go before accounts and accounts before their groups.
+rr_accounts_rolledback() {
+  local undo="$PRE_DIR/accounts.undo" kind a c i ok=0
+  local -a recs=()
+  local -A made=()
+  [[ -s "$undo" ]] || return 0
+  mapfile -t recs < "$undo"
+  for (( i = 0; i < ${#recs[@]}; i++ )); do
+    read -r kind a c <<< "${recs[i]}"
+    if [[ "$kind" == group ]]; then made[$a]=1; fi
+  done
+  for (( i = ${#recs[@]} - 1; i >= 0; i-- )); do
+    read -r kind a c <<< "${recs[i]}"
+    case "$kind" in
+      member)
+        if ! gpasswd -d "$a" "$c" < /dev/null > /dev/null; then
+          echo "accounts: undo FAILED: gpasswd -d $a $c" >&2
+          ok=1
+        fi ;;
+      user) rr_accounts_undo_user "$a" "${made[$a]:-}" || ok=1 ;;
+      group)
+        # userdel may already have taken it (see rr_accounts_undo_user).
+        if rr_accounts_group_line "$a" > /dev/null && ! groupdel "$a" < /dev/null; then
+          echo "accounts: undo FAILED: groupdel $a" >&2
+          ok=1
+        fi ;;
+    esac
+  done
+  if (( ok == 0 )); then
+    echo "accounts: undone: the accounts, groups and memberships this run added are removed"
+  else
+    echo "accounts: undo INCOMPLETE; compare by hand against $undo" >&2
+  fi
+  return $ok
+}
+
+# rr_phase_accounts: refuses, before anything is shown or written, an archive
+# without the account files.
+rr_phase_accounts() {
+  local f
+  for f in passwd group; do
+    if [[ ! -f "$STAGE/etc/$f" || -L "$STAGE/etc/$f" ]]; then
+      echo "accounts: no account files in archive (etc/passwd, etc/group); refusing the phase, nothing written" >&2
+      exit 2
+    fi
+  done
+  rr_run_phase accounts
+}
+
 # --- etc ---------------------------------------------------------------------
 
 # The spec's /etc allowlist, relative to etc/. A trailing "/" means the

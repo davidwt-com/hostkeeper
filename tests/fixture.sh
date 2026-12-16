@@ -34,11 +34,15 @@
 #                               on (see _fx_apt_archive) and replaces
 #                               pkg-selections.txt with FX_APT_SELECTIONS
 #         --no-pkg-list         leaves pkg-selections.txt out
+#         --accounts            adds the account files the accounts phase
+#                               reads (see _fx_accounts_archive); applied
+#                               after --etc, whose passwd it replaces
 #
-#   fx_root <dir> [--codename C] [--etc] [--apt]
+#   fx_root <dir> [--codename C] [--etc] [--apt] [--accounts]
 #       builds a target tree (the "fresh host") to restore into. --etc adds
 #       the host's side of the same /etc paths (see _fx_etc_root); --apt the
-#       host's /etc/apt (see _fx_apt_root).
+#       host's /etc/apt (see _fx_apt_root); --accounts the host's account
+#       files (see _fx_accounts_root).
 #
 # Every fixture file's contents include FX_SENTINEL, so a test can prove that
 # no runner output ever carries file contents. Key bodies carry it too, so the
@@ -230,9 +234,73 @@ _fx_apt_root() {
   _fx_file "$d/etc/apt/apt.conf.d/50unattended-upgrades" 644 'Unattended-Upgrade::Origins-Pattern { "host"; };'
 }
 
+# The accounts fixture. Password hashes carry the sentinel, so the leak check
+# covers them; tests also look for each whole hash string.
+FX_HASH_ALICE="\$6\$fxsalt1\$ALICEHASH-${FX_SENTINEL}"
+FX_HASH_BOB="\$6\$fxsalt2\$BOBHASH-${FX_SENTINEL}"
+FX_HASH_DAVE="\$6\$fxsalt3\$DAVEHASH-${FX_SENTINEL}"
+
+# _fx_accounts_archive <src>: the archive's account files.
+#   alice  uid 1000: exists on the host with another uid (the warning); in
+#          sudo and docker
+#   bob    uid 1001, /bin/zsh: missing on the host, and so is his primary
+#          group; in sudo, docker and media (media is not on the host)
+#   carol  uid 1002: missing; her shadow hash is empty (left locked)
+#   dave   uid 1003: missing, but the host gives uid 1003 to zed (refused)
+#   -oops  uid 1004: an invalid name (refused, never passed to a tool)
+#   daemon and nobody: outside the human range (ignored)
+# A group with an invalid name lists bob; it must never reach a tool.
+_fx_accounts_archive() {
+  local s=$1
+  mkdir -p "$s/etc"
+  cat > "$s/etc/passwd" <<EOF
+root:x:0:0:root ${FX_SENTINEL}:/root:/bin/bash
+daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
+alice:x:1000:1000:Alice ${FX_SENTINEL}:/home/alice:/bin/bash
+bob:x:1001:1001:Bob ${FX_SENTINEL}:/home/bob:/bin/zsh
+carol:x:1002:1002:Carol ${FX_SENTINEL}:/home/carol:/bin/bash
+dave:x:1003:1003:Dave ${FX_SENTINEL}:/home/dave:/bin/bash
+-oops:x:1004:1004:Oops ${FX_SENTINEL}:/home/oops:/bin/sh
+nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
+EOF
+  cat > "$s/etc/group" <<EOF
+root:x:0:
+sudo:x:27:alice,bob
+docker:x:999:alice,bob
+media:x:1500:bob
+-grp:x:1600:bob
+alice:x:1000:
+bob:x:1001:
+carol:x:1002:
+dave:x:1003:
+nogroup:x:65534:
+EOF
+  cat > "$s/etc/shadow" <<EOF
+root:\$6\$fxsalt0\$ROOTHASH-${FX_SENTINEL}:20000:0:99999:7:::
+alice:${FX_HASH_ALICE}:20000:0:99999:7:::
+bob:${FX_HASH_BOB}:20000:0:99999:7:::
+carol::20000:0:99999:7:::
+dave:${FX_HASH_DAVE}:20000:0:99999:7:::
+EOF
+  chmod 644 "$s/etc/passwd" "$s/etc/group"
+  chmod 640 "$s/etc/shadow"
+}
+
+# _fx_accounts_root <dir>: the host's account files: alice with uid 1100,
+# zed holding uid 1003, sudo and docker with no members.
+_fx_accounts_root() {
+  local d=$1
+  mkdir -p "$d/etc"
+  printf '%s\n' 'root:x:0:0:root:/root:/bin/bash' \
+    'alice:x:1100:1100::/home/alice:/bin/bash' \
+    'zed:x:1003:1003::/home/zed:/bin/bash' > "$d/etc/passwd"
+  printf '%s\n' 'root:x:0:' 'sudo:x:27:' 'docker:x:999:' 'alice:x:1100:' 'zed:x:1003:' > "$d/etc/group"
+  chmod 644 "$d/etc/passwd" "$d/etc/group"
+}
+
 fx_archive() {
   local dir=$1 id=debian codename=trixie osr=file usrlib=0 lsb=0 debver=0 debsrc=0 srclist=0 etc=0
-  local apt=0 pkglist=1
+  local apt=0 pkglist=1 accounts=0
   local src nest m
   local -a members=()
   shift
@@ -252,6 +320,7 @@ fx_archive() {
       --etc) etc=1; shift ;;
       --apt) apt=1; shift ;;
       --no-pkg-list) pkglist=0; shift ;;
+      --accounts) accounts=1; shift ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -287,6 +356,7 @@ fx_archive() {
   fi
 
   if [[ $etc -eq 1 ]]; then _fx_etc_archive "$src"; fi
+  if [[ $accounts -eq 1 ]]; then _fx_accounts_archive "$src"; fi
 
   # sbin: one of each change kind against fx_root (changed, new, new dir,
   # newline-named new file, dir with a different mode, file with the same
@@ -352,13 +422,14 @@ fx_archive() {
 }
 
 fx_root() {
-  local dir=$1 codename=trixie etc=0 apt=0
+  local dir=$1 codename=trixie etc=0 apt=0 accounts=0
   shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --codename) codename=$2; shift 2 ;;
       --etc) etc=1; shift ;;
       --apt) apt=1; shift ;;
+      --accounts) accounts=1; shift ;;
       *) echo "fx_root: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -382,6 +453,7 @@ fx_root() {
   chmod 700 "$dir/root"
   if [[ $etc -eq 1 ]]; then _fx_etc_root "$dir"; fi
   if [[ $apt -eq 1 ]]; then _fx_apt_root "$dir" "$codename"; fi
+  if [[ $accounts -eq 1 ]]; then _fx_accounts_root "$dir"; fi
 
   _fx_settle "$dir"
 }

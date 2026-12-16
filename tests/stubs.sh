@@ -56,6 +56,19 @@
 # The useradd and `docker volume inspect` stubs write under $ROOT, taken from
 # the environment (run the runner with ROOT=<target> exported). They refuse to
 # run if ROOT is unset or "/", so a stub can never touch the real system.
+#
+# The other account tools edit $ROOT/etc's account files the same way, so a
+# second run sees what the first one did: groupadd -g GID NAME appends a group
+# line; `usermod -aG GROUP USER` adds USER to GROUP's member list; userdel
+# NAME and groupdel NAME delete the line; `gpasswd -d USER GROUP` drops USER
+# from GROUP's member list. Any other usermod call is only recorded.
+#
+#   STUB_ACCOUNT_FAIL     `<tool> <args>` exits 1 (writing nothing) when
+#                         "<tool> <args>" equals this string exactly, for the
+#                         account tools (e.g. "usermod -aG docker bob")
+#   STUB_USERGROUPS       when set, userdel NAME also deletes the group NAME
+#                         when it is NAME's primary group and has no members,
+#                         as the real one does with USERGROUPS_ENAB yes
 
 stubs_install() {
   local bin=$1 state=$2 n
@@ -79,6 +92,30 @@ safe_root() {
 }
 
 in_owned() { [[ -n "${STUB_OWNED:-}" && -f "$STUB_OWNED" ]] && grep -qxF -- "$1" "$STUB_OWNED"; }
+
+# acct_fail: honour STUB_ACCOUNT_FAIL for the account tools.
+acct_fail() { if [[ -n "${STUB_ACCOUNT_FAIL:-}" && "$name $*" == "$STUB_ACCOUNT_FAIL" ]]; then exit 1; fi; }
+
+# acct_drop <file> <name>: delete the line for <name> from an account file.
+acct_drop() {
+  awk -F: -v n="$2" '$1 != n' "$1" > "$1.stub-tmp" && cat "$1.stub-tmp" > "$1" && rm -f "$1.stub-tmp"
+}
+
+# acct_members <group-file> <group> <user> <add|del>: edit a member list.
+acct_members() {
+  awk -F: -v OFS=: -v g="$2" -v u="$3" -v op="$4" '
+    $1 == g {
+      n = split($4, m, ","); out = ""; have = 0
+      for (i = 1; i <= n; i++) {
+        if (m[i] == "") continue
+        if (m[i] == u) { have = 1; if (op == "del") continue }
+        out = out (out == "" ? "" : ",") m[i]
+      }
+      if (op == "add" && !have) out = out (out == "" ? "" : ",") u
+      $4 = out
+    }
+    { print }' "$1" > "$1.stub-tmp" && cat "$1.stub-tmp" > "$1" && rm -f "$1.stub-tmp"
+}
 
 case "$name" in
   sshd)
@@ -167,11 +204,13 @@ case "$name" in
     exit 0
     ;;
   chpasswd)
+    acct_fail "$@"
     cat >> "$STUB_STATE/chpasswd.stdin"
     exit 0
     ;;
   useradd)
     # useradd [-u UID] [-g GID] [-d HOME] [-s SHELL] [-M] ... NAME
+    acct_fail "$@"
     uid="" gid="" home="" shell="" user=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -186,6 +225,58 @@ case "$name" in
     done
     r="$(safe_root)" || exit 1
     echo "${user}:x:${uid}:${gid}::${home}:${shell}" >> "$r/etc/passwd"
+    exit 0
+    ;;
+  groupadd)
+    # groupadd -g GID NAME
+    acct_fail "$@"
+    gid="" grp=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        -g) gid=$2; shift 2 ;;
+        -*) shift ;;
+        *) grp=$1; shift ;;
+      esac
+    done
+    r="$(safe_root)" || exit 1
+    echo "${grp}:x:${gid}:" >> "$r/etc/group"
+    exit 0
+    ;;
+  usermod)
+    acct_fail "$@"
+    if [[ "${1:-}" == "-aG" && $# -eq 3 ]]; then
+      r="$(safe_root)" || exit 1
+      acct_members "$r/etc/group" "$2" "$3" add
+    fi
+    exit 0
+    ;;
+  userdel)
+    acct_fail "$@"
+    r="$(safe_root)" || exit 1
+    u="${*: -1}"
+    if [[ -n "${STUB_USERGROUPS:-}" ]]; then
+      # As the real one with USERGROUPS_ENAB: the user's same-named primary
+      # group goes too, unless it has members.
+      ug="$(awk -F: -v n="$u" '$1 == n { print $4; exit }' "$r/etc/passwd")"
+      if awk -F: -v n="$u" -v g="$ug" '$1 == n && $3 == g && $4 == "" { f = 1 } END { exit !f }' "$r/etc/group"; then
+        acct_drop "$r/etc/group" "$u"
+      fi
+    fi
+    acct_drop "$r/etc/passwd" "$u"
+    exit 0
+    ;;
+  groupdel)
+    acct_fail "$@"
+    r="$(safe_root)" || exit 1
+    acct_drop "$r/etc/group" "${*: -1}"
+    exit 0
+    ;;
+  gpasswd)
+    acct_fail "$@"
+    if [[ "${1:-}" == "-d" && $# -eq 3 ]]; then
+      r="$(safe_root)" || exit 1
+      acct_members "$r/etc/group" "$3" "$2" del
+    fi
     exit 0
     ;;
   docker)
@@ -227,7 +318,7 @@ case "$name" in
     exit 0
     ;;
 esac
-# usermod, ufw and anything else: record the call, succeed.
+# ufw and anything else: record the call, succeed.
 exit 0
 STUB
   } > "$bin/.hk-stub"
@@ -235,7 +326,8 @@ STUB
 
   # ssh-keygen is stubbed only so that a call to it would show in calls.log:
   # the runner must print `ssh-keygen -R <host>` as an instruction, never run it.
-  for n in apt-get apt-cache dpkg dpkg-query useradd usermod chpasswd systemctl sshd visudo docker ufw ssh-keygen; do
+  for n in apt-get apt-cache dpkg dpkg-query useradd usermod chpasswd systemctl sshd visudo docker ufw ssh-keygen \
+           groupadd userdel groupdel gpasswd; do
     ln -sf .hk-stub "$bin/$n"
   done
 }
