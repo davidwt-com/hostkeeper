@@ -30,10 +30,15 @@
 #                               never-restore files, systemd units with
 #                               .wants links, an alias unit link, and a
 #                               copy of the packaged ssh.service
+#         --apt                 adds the /etc/apt content the apt phase works
+#                               on (see _fx_apt_archive) and replaces
+#                               pkg-selections.txt with FX_APT_SELECTIONS
+#         --no-pkg-list         leaves pkg-selections.txt out
 #
-#   fx_root <dir> [--codename C] [--etc]
+#   fx_root <dir> [--codename C] [--etc] [--apt]
 #       builds a target tree (the "fresh host") to restore into. --etc adds
-#       the host's side of the same /etc paths (see _fx_etc_root).
+#       the host's side of the same /etc paths (see _fx_etc_root); --apt the
+#       host's /etc/apt (see _fx_apt_root).
 #
 # Every fixture file's contents include FX_SENTINEL, so a test can prove that
 # no runner output ever carries file contents. Key bodies carry it too, so the
@@ -168,8 +173,63 @@ _fx_etc_root() {
 ExecStart=/usr/sbin/sshd -D # packaged, new release'
 }
 
+# The apt fixture. The docker repository URL (what STUB_APT_FAIL_URL names to
+# make its update fail), and the archived package list: four kinds of
+# packages the filter must drop, and the two it keeps.
+FX_APT_DOCKER_URL=https://download.docker.com/linux/debian
+FX_APT_SELECTIONS='linux-image-amd64			install
+grub-pc					install
+cloud-init				install
+vim					deinstall
+curl					install
+docker-ce				install'
+
+# _fx_apt_archive <src> <codename>: the archive side of /etc/apt. Sources:
+# the distribution's (sources.list, debian.sources, a deb.debian.org
+# backports.sources) and two third-party ones: docker.list, and a deb822
+# extra.sources holding the codename in a URL path segment, with a -security
+# suffix, inside a longer word, and in an inline Signed-By key block (which
+# must never be rewritten or printed). Keyrings: docker's, and the
+# distribution's debian-archive-* one. Config: a packaged
+# 50unattended-upgrades and an operator's 99local and pin. Only comment and
+# key lines carry the sentinel: repository lines may be printed.
+_fx_apt_archive() {
+  local s=$1 c=$2
+  mkdir -p "$s/etc/apt/sources.list.d"
+  printf '# %s\ndeb http://deb.debian.org/debian %s main\n' "$FX_SENTINEL" "$c" > "$s/etc/apt/sources.list"
+  printf '# %s\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: %s %s-updates\nComponents: main\n' \
+    "$FX_SENTINEL" "$c" "$c" > "$s/etc/apt/sources.list.d/debian.sources"
+  printf '# %s\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: %s-backports\nComponents: main\n' \
+    "$FX_SENTINEL" "$c" > "$s/etc/apt/sources.list.d/backports.sources"
+  printf '# %s %s\ndeb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] %s %s stable\n' \
+    "$FX_SENTINEL" "$c" "$FX_APT_DOCKER_URL" "$c" > "$s/etc/apt/sources.list.d/docker.list"
+  printf '# %s\nTypes: deb\nURIs: https://repo.example.net/apt/%s-backports/\nSuites: %s-security %sish\nComponents: main\nSigned-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n .\n mQINB-%s %s key-body\n -----END PGP PUBLIC KEY BLOCK-----\n' \
+    "$FX_SENTINEL" "$c" "$c" "$c" "$FX_SENTINEL" "$c" > "$s/etc/apt/sources.list.d/extra.sources"
+  chmod 644 "$s"/etc/apt/sources.list "$s"/etc/apt/sources.list.d/*
+  _fx_file "$s/etc/apt/keyrings/docker.gpg" 644 'DOCKER KEYRING BODY'
+  _fx_file "$s/etc/apt/trusted.gpg.d/debian-archive-$c-automatic.asc" 644 'DEBIAN ARCHIVE KEY BODY'
+  _fx_file "$s/etc/apt/apt.conf.d/50unattended-upgrades" 644 'Unattended-Upgrade::Origins-Pattern { "archive"; };'
+  _fx_file "$s/etc/apt/apt.conf.d/99local" 644 'APT::Install-Recommends "false";'
+  _fx_file "$s/etc/apt/preferences.d/docker-pin" 644 'Package: docker-ce'
+}
+
+# _fx_apt_root <dir> <codename>: the host's /etc/apt as a fresh install has
+# it: its own debian.sources and distribution keyring, a packaged
+# 50unattended-upgrades that differs from the archive's, empty keyrings/ and
+# preferences.d/.
+_fx_apt_root() {
+  local d=$1 c=$2
+  mkdir -p "$d/etc/apt/sources.list.d" "$d/etc/apt/keyrings" "$d/etc/apt/preferences.d"
+  printf '# %s\nTypes: deb\nURIs: http://deb.debian.org/debian\nSuites: %s %s-updates\nComponents: main\n' \
+    "$FX_SENTINEL" "$c" "$c" > "$d/etc/apt/sources.list.d/debian.sources"
+  chmod 644 "$d/etc/apt/sources.list.d/debian.sources"
+  _fx_file "$d/etc/apt/trusted.gpg.d/debian-archive-$c-automatic.asc" 644 'HOST ARCHIVE KEY BODY'
+  _fx_file "$d/etc/apt/apt.conf.d/50unattended-upgrades" 644 'Unattended-Upgrade::Origins-Pattern { "host"; };'
+}
+
 fx_archive() {
   local dir=$1 id=debian codename=trixie osr=file usrlib=0 lsb=0 debver=0 debsrc=0 srclist=0 etc=0
+  local apt=0 pkglist=1
   local src nest m
   local -a members=()
   shift
@@ -187,6 +247,8 @@ fx_archive() {
       --debian-sources-nosuite) debsrc=3; shift ;;
       --sources-list) srclist=1; shift ;;
       --etc) etc=1; shift ;;
+      --apt) apt=1; shift ;;
+      --no-pkg-list) pkglist=0; shift ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -266,7 +328,13 @@ fx_archive() {
   tar -czf "$src/var/backups/hostkeeper/app/20261130-020000.tar.gz" --sort=name --owner=0 --group=0 --numeric-owner -C "$nest" root
   rm -rf "$nest"
 
-  printf 'bash\t\t\t\t\t\tinstall\ncurl\t\t\t\t\t\tinstall\n# %s\n' "$FX_SENTINEL" > "$src/pkg-selections.txt"
+  if [[ $apt -eq 1 ]]; then
+    _fx_apt_archive "$src" "$codename"
+    printf '%s\n# %s\n' "$FX_APT_SELECTIONS" "$FX_SENTINEL" > "$src/pkg-selections.txt"
+  else
+    printf 'bash\t\t\t\t\t\tinstall\ncurl\t\t\t\t\t\tinstall\n# %s\n' "$FX_SENTINEL" > "$src/pkg-selections.txt"
+  fi
+  if [[ $pkglist -eq 0 ]]; then rm -f "$src/pkg-selections.txt"; fi
 
   _fx_settle "$src"
   # Only the paths host-backup names, so (as there) usr/, usr/local/, var/
@@ -281,12 +349,13 @@ fx_archive() {
 }
 
 fx_root() {
-  local dir=$1 codename=trixie etc=0
+  local dir=$1 codename=trixie etc=0 apt=0
   shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --codename) codename=$2; shift 2 ;;
       --etc) etc=1; shift ;;
+      --apt) apt=1; shift ;;
       *) echo "fx_root: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -309,6 +378,7 @@ fx_root() {
   mkdir -p "$dir/root" "$dir/var/spool/cron/crontabs"
   chmod 700 "$dir/root"
   if [[ $etc -eq 1 ]]; then _fx_etc_root "$dir"; fi
+  if [[ $apt -eq 1 ]]; then _fx_apt_root "$dir" "$codename"; fi
 
   _fx_settle "$dir"
 }

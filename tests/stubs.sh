@@ -37,7 +37,10 @@
 #                         link $ROOT/etc/systemd/system/multi-user.target.wants/<unit>
 #                         as the real one would
 #   STUB_APT_FAIL_URL     `apt-get update` prints an E: line naming this URL and
-#                         exits 100
+#                         exits 100 -- with ROOT set, only while the URL is
+#                         still named in $ROOT/etc/apt/sources.list or a file
+#                         in sources.list.d/ (as real apt: removing the source
+#                         removes the error)
 #   STUB_INSTALLED        file of package names (or "name state" lines) that
 #                         `dpkg --get-selections` reports
 #   STUB_DOCKER_INUSE     whitespace-separated volume names that
@@ -139,7 +142,10 @@ case "$name" in
     exit 0
     ;;
   apt-get)
-    if [[ "${1:-}" == "update" && -n "${STUB_APT_FAIL_URL:-}" ]]; then
+    if [[ "${1:-}" == "update" && -n "${STUB_APT_FAIL_URL:-}" ]] \
+       && { [[ -z "${ROOT:-}" || "${ROOT%/}" == "" ]] \
+            || cat "${ROOT%/}/etc/apt/sources.list" "${ROOT%/}"/etc/apt/sources.list.d/* 2> /dev/null \
+                 | grep -qF -- "$STUB_APT_FAIL_URL"; }; then
       echo "E: The repository '${STUB_APT_FAIL_URL} stub Release' does not have a Release file." >&2
       exit 100
     fi

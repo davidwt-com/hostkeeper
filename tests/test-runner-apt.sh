@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# Tests for the apt phase of remote/restore-runner.sh: the package filter, the
+# codename rewrite, the apt-get/dpkg call sequence, cross-release mode (the
+# host's distribution sources kept, third-party sources rewritten, a failing
+# rewritten repository rolled back on its own), the done check, and the
+# missing package list. Same harness as test-runner-etc.sh: fakeroot, --root
+# and --backup-root in a temp dir, stubs first on PATH, answers on stdin.
+# Every run names its phase explicitly.
+
+set -uo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck source=tests/lib.sh
+source tests/lib.sh
+# shellcheck source=tests/fixture.sh
+source tests/fixture.sh
+# shellcheck source=tests/stubs.sh
+source tests/stubs.sh
+
+RUNNER="$PWD/remote/restore-runner.sh"
+BIN="$T_TMP/bin"
+STATE="$T_TMP/state"
+CALLS="$STATE/calls.log"
+SETSEL="$STATE/dpkg-set-selections.stdin"
+MERGE="$STATE/dpkg-merge-avail.stdin"
+stubs_install "$BIN" "$STATE"
+ALL="$T_TMP/all-output.txt"   # every run's stdout+stderr, for the leak check
+: > "$ALL"
+STEM="${FX_NAME%.tar.gz}"
+A=etc/apt
+N=0
+
+# new_env <name> [fx_root flags]: fresh target root R and backup root B.
+new_env() {
+  local name=$1; shift
+  E="$T_TMP/$name"
+  R="$E/root"
+  B="$E/broot"
+  fx_root "$R" --apt "$@"
+}
+
+# rr <answers> <runner args...>: run the runner as (fake) root with a fresh
+# calls.log and fresh stdin captures. STUB_* settings come from the caller's
+# environment. Sets RC, OUT.
+rr() {
+  local answers=$1 frs="$E/fakeroot.state"
+  local -a fri=()
+  shift
+  N=$((N + 1))
+  OUT="$T_TMP/out.$N.txt"
+  : > "$CALLS"
+  rm -f "$SETSEL" "$MERGE"
+  if [[ -f "$frs" ]]; then fri=(-i "$frs"); fi
+  printf '%b' "$answers" \
+    | ROOT="$R" PATH="$BIN:$PATH" fakeroot "${fri[@]}" -s "$frs" -- \
+        bash "$RUNNER" --root "$R" --backup-root "$B" "$@" > "$OUT" 2>&1
+  RC=$?
+  cat "$OUT" >> "$ALL"
+}
+
+# tree_state <dir>: every entry's path, type, mode, size, mtime and link
+# target, plus a checksum of every regular file.
+tree_state() {
+  (
+    cd "$1" || exit 1
+    find . -printf '%P|%y|%m|%s|%T@|%l\n' | LC_ALL=C sort
+    find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum
+  )
+}
+
+# section <header> <file>: the indented lines that follow <header> in <file>.
+section() {
+  awk -v h="$1" 'index($0, h) { on = 1; next } on && /^    / { print; next } on { exit }' "$2"
+}
+
+# calls_seq: the apt/dpkg calls of the last run, one per line.
+calls_seq() { grep -E '^(apt-get|apt-cache|dpkg) ' "$CALLS"; }
+
+# installed <name>...: a STUB_INSTALLED file for this env.
+installed() { if [[ $# -gt 0 ]]; then printf '%s\n' "$@" > "$E/installed.txt"; else : > "$E/installed.txt"; fi; }
+
+# --- rr_pkg_filter ---------------------------------------------------------------
+
+got="$(
+  source "$RUNNER"
+  printf '%s\n' 'linux-image-amd64	install' 'grub-pc	install' 'cloud-init	install' \
+    'vim	deinstall' 'curl	install' 'docker-ce	install' | rr_pkg_filter
+)"
+t_eq "$got" "curl install
+docker-ce install" "filter: only install lines, minus kernel, bootloader and cloud packages"
+
+got="$(
+  source "$RUNNER"
+  printf '%s\n' 'linux-headers-amd64 install' 'linux-modules-6.1 install' 'grub-efi-amd64-signed:amd64 install' \
+    'shim-signed:amd64 install' 'netplan.io install' 'ifupdown2 install' 'network-manager install' \
+    'qemu-guest-agent install' 'open-vm-tools install' 'qemu-utils install' 'libc6:amd64 install' \
+    'tmux purge' 'htop hold' '# comment install' '' 'cloudflared install' | rr_pkg_filter
+)"
+t_eq "$got" "qemu-utils install
+libc6:amd64 install
+cloudflared install" "filter: every glob, :arch names, only exact qemu-guest-agent, no hold/purge/comment lines"
+
+# --- rr_rewrite_codename ------------------------------------------------------------
+
+printf '%s\n' 'deb http://x.example/debian trixie-security main' \
+  'deb https://x.example/apt/trixie-backports/ ./' \
+  'deb http://x.example/debian trixieish main' > "$T_TMP/cases.list"
+got="$( source "$RUNNER"; rr_rewrite_codename "$T_TMP/cases.list" trixie forky )"
+t_eq "$(sed -n 1p <<< "$got")" "deb http://x.example/debian forky-security main" "rewrite: trixie-security becomes forky-security"
+t_eq "$(sed -n 2p <<< "$got")" "deb https://x.example/apt/forky-backports/ ./" "rewrite: /trixie-backports/ becomes /forky-backports/"
+t_eq "$(sed -n 3p <<< "$got")" "deb http://x.example/debian trixieish main" "rewrite: trixieish unchanged"
+
+printf '%s\n' 'Suites: "trixie" trixie:x' 'Signed-By: /etc/apt/keyrings/trixie/k.gpg' ' trixie key line' \
+  'Suites: xtrixie trixie' > "$T_TMP/cases.sources"
+got="$( source "$RUNNER"; rr_rewrite_codename "$T_TMP/cases.sources" trixie forky )"
+t_eq "$got" 'Suites: "forky" forky:x
+Signed-By: /etc/apt/keyrings/trixie/k.gpg
+ trixie key line
+Suites: xtrixie forky' "rewrite: deb822 \" and : boundaries; Signed-By and continuation (key) lines untouched"
+
+got="$( source "$RUNNER"; printf 'deb http://x/ a.b main\n' > "$T_TMP/dot.list"; rr_rewrite_codename "$T_TMP/dot.list" a.b c )"
+t_eq "$got" "deb http://x/ c main" "rewrite: the old name is literal text, not a pattern"
+got="$( source "$RUNNER"; printf 'deb http://x/ axb main\n' > "$T_TMP/dot.list"; rr_rewrite_codename "$T_TMP/dot.list" a.b c )"
+t_eq "$got" "deb http://x/ axb main" "rewrite: a . in the old name matches only a ."
+
+# --- normal mode, yes ----------------------------------------------------------------
+
+new_env normal
+installed curl bash
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_INSTALLED="$E/installed.txt" rr "yes\n" "$ARC" apt
+t_eq "$RC" "0" "normal: exit 0"
+t_grep 'apt: check ok' "$OUT" "normal: check passes"
+t_grep 'DOCKER' "$R/$A/keyrings/docker.gpg" "normal: keyrings/docker.gpg restored"
+t_grep "$FX_APT_DOCKER_URL trixie stable" "$R/$A/sources.list.d/docker.list" "normal: sources.list.d/docker.list restored as archived"
+t_grep '^deb ' "$R/$A/sources.list" "normal: sources.list restored (same release)"
+t_file "$R/$A/trusted.gpg.d/debian-archive-trixie-automatic.asc" "normal: trusted.gpg.d restored"
+t_grep 'archive' "$R/$A/apt.conf.d/50unattended-upgrades" "normal: apt.conf.d restored (same release)"
+t_file "$R/$A/preferences.d/docker-pin" "normal: preferences.d restored"
+
+t_eq "$(calls_seq | sed -E 's/^(apt-get -y dselect-upgrade).*/\1/')" "dpkg --get-selections
+apt-get update
+apt-cache dumpavail
+dpkg --merge-avail
+dpkg --set-selections
+apt-get -y dselect-upgrade
+dpkg --get-selections" "normal: update, dumpavail, merge-avail, set-selections, dselect-upgrade, in order"
+t_nogrep 'clear-selections' "$CALLS" "normal: dpkg --clear-selections never run"
+t_eq "$(cat "$SETSEL")" "curl install
+docker-ce install" "normal: set-selections input is exactly the filtered list"
+t_grep '^Package: stub-package$' "$MERGE" "normal: merge-avail fed apt-cache dumpavail's output"
+
+pre="$(awk '/apply this phase/ { exit } { print }' "$OUT")"
+t_grep '^  .* etc/apt/sources.list.d/docker.list$' <(printf '%s\n' "$pre") "preview: lists the apt config paths"
+t_eq "$(section 'packages to install' <(printf '%s\n' "$pre"))" "    docker-ce" \
+  "preview: packages to install = filtered list minus installed"
+t_eq "$(section 'unavailable:' "$OUT")" "    docker-ce" "done check: a package still not installed is listed as unavailable"
+t_grep 'apt: done' "$OUT" "done check: unavailable packages are not a failure"
+
+# Again, with everything in place: nothing to do.
+installed curl docker-ce
+ARC="$(fx_archive "$E/a2" --apt)"
+STUB_INSTALLED="$E/installed.txt" rr "yes\n" "$ARC" apt
+t_eq "$RC" "0" "normal again: exit 0"
+t_grep 'apt: already done' "$OUT" "normal again: already done"
+t_nogrep 'apply this phase' "$OUT" "normal again: no prompt"
+t_nogrep '^apt-get' "$CALLS" "normal again: apt-get not run"
+
+# Nothing installed on the host: every filtered package is previewed.
+new_env empty
+installed
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_INSTALLED="$E/installed.txt" rr "no\n" "$ARC" apt
+t_eq "$(section 'packages to install' "$OUT")" "    curl
+    docker-ce" "preview, nothing installed: the whole filtered list"
+
+# --- answered no: nothing runs ---------------------------------------------------------
+
+new_env no
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt)"
+rr "no\n" "$ARC" apt
+t_eq "$RC" "0" "no: exit 0"
+t_grep 'apt: skipped' "$OUT" "no: skipped"
+t_eq "$(tree_state "$R")" "$before" "no: target unchanged"
+t_nogrep '^(apt-get|apt-cache|dpkg --(merge|set))' "$CALLS" "no: no apt-get, dumpavail or selection calls"
+
+# --- normal mode, apt-get update fails: the whole phase rolls back ---------------------
+
+new_env normalfail
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_APT_FAIL_URL="$FX_APT_DOCKER_URL" rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "normal, update fails: exit 2"
+t_grep 'apt-get update FAILED' "$OUT" "normal, update fails: says so"
+t_eq "$(tree_state "$R")" "$before" "normal, update fails: target identical to before"
+t_nogrep 'dselect-upgrade|set-selections' "$CALLS" "normal, update fails: nothing installed"
+
+# --- a failed check rolls back, and apt's lists are refreshed for the old sources ------
+
+new_env failcheck
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt)"
+RR_TEST_FAIL_CHECK=apt rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "forced check failure: exit 2"
+t_eq "$(tree_state "$R")" "$before" "forced check failure: target identical to before"
+t_eq "$(calls_seq | tail -1)" "apt-get update" "forced check failure: apt-get update after the rollback"
+
+# --- cross-release mode ------------------------------------------------------------------
+
+new_env cross --codename forky
+printf '%s\n' /etc/apt/apt.conf.d/50unattended-upgrades > "$E/owned.txt"
+installed curl docker-ce
+debsrc_before="$(sha256sum < "$R/$A/sources.list.d/debian.sources")"
+key_before="$(sha256sum < "$R/$A/trusted.gpg.d/debian-archive-forky-automatic.asc")"
+ARC="$(fx_archive "$E/a" --apt --codename trixie)"
+STUB_OWNED="$E/owned.txt" STUB_INSTALLED="$E/installed.txt" rr "yes\n" "$ARC" apt
+t_eq "$RC" "0" "cross: exit 0"
+t_grep '^mode: cross;' "$OUT" "cross: cross mode"
+t_eq "$(sha256sum < "$R/$A/sources.list.d/debian.sources")" "$debsrc_before" "cross: host's debian.sources byte-identical"
+t_eq "$(sha256sum < "$R/$A/trusted.gpg.d/debian-archive-forky-automatic.asc")" "$key_before" "cross: host's distribution keyring unchanged"
+t_nofile "$R/$A/sources.list" "cross: archived sources.list not restored"
+t_nofile "$R/$A/sources.list.d/backports.sources" "cross: a *.sources on a debian.org host not restored"
+t_nofile "$R/$A/trusted.gpg.d/debian-archive-trixie-automatic.asc" "cross: debian-archive-* keyring not restored"
+t_grep 'forky' "$R/$A/sources.list.d/docker.list" "cross: docker.list has the new codename"
+t_nogrep 'trixie' "$R/$A/sources.list.d/docker.list" "cross: docker.list has no old codename"
+t_grep '^URIs: https://repo.example.net/apt/forky-backports/$' "$R/$A/sources.list.d/extra.sources" "cross: codename in a URL path segment rewritten"
+t_grep '^Suites: forky-security trixieish$' "$R/$A/sources.list.d/extra.sources" "cross: -security suffix rewritten, a longer word not"
+t_grep "^ mQINB-$FX_SENTINEL trixie key-body$" "$R/$A/sources.list.d/extra.sources" "cross: inline Signed-By key block untouched"
+t_eq "$(stat -c %Y "$R/$A/sources.list.d/docker.list")" "$(date -d "$FX_MTIME" +%s)" "cross: rewritten file keeps the archived mtime"
+t_grep 'DOCKER' "$R/$A/keyrings/docker.gpg" "cross: third-party keyring restored as-is"
+t_grep 'host' "$R/$A/apt.conf.d/50unattended-upgrades" "cross: package-owned apt.conf.d file unchanged"
+t_file "$R/$A/apt.conf.d/99local" "cross: operator's apt.conf.d file restored"
+t_file "$R/$A/preferences.d/docker-pin" "cross: operator's preferences.d file restored"
+t_eq "$(section 'review by hand:' "$OUT")" "    etc/apt/apt.conf.d/50unattended-upgrades" \
+  "cross: package-owned apt.conf.d file listed for review (path only)"
+pre="$(awk '/apply this phase/ { exit } { print }' "$OUT")"
+rw="$(section 'rewritten for forky' <(printf '%s\n' "$pre"))"
+t_grep "^    sources.list.d/docker.list: deb \[arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg\] $FX_APT_DOCKER_URL forky stable$" \
+  <(printf '%s\n' "$rw") "cross preview: shows the rewritten docker line"
+t_grep '^    sources.list.d/extra.sources: Suites: forky-security trixieish$' <(printf '%s\n' "$rw") \
+  "cross preview: shows the rewritten Suites line"
+t_nogrep '#|key-body|PGP' <(printf '%s\n' "$rw") "cross preview: no comment or key lines among the rewritten lines"
+t_grep '^  .* etc/apt/sources.list.d/docker.list$' <(printf '%s\n' "$pre") "cross preview: rewritten file in the itemized list"
+t_nogrep '^  \S+ etc/apt/sources.list.d/debian.sources$' <(printf '%s\n' "$pre") "cross preview: debian.sources not itemized"
+kept="$(section 'kept:' <(printf '%s\n' "$pre"))"
+t_eq "$kept" "    etc/apt/sources.list
+    etc/apt/sources.list.d/backports.sources
+    etc/apt/sources.list.d/debian.sources
+    etc/apt/trusted.gpg.d/debian-archive-trixie-automatic.asc" "cross preview: the archive's distribution sources and keyring listed as kept"
+t_grep '^apt-get -y .*dselect-upgrade' "$CALLS" "cross: packages installed"
+
+# Again: the rewritten copies compare equal, so nothing is left to do.
+ARC="$(fx_archive "$E/a2" --apt --codename trixie)"
+STUB_OWNED="$E/owned.txt" STUB_INSTALLED="$E/installed.txt" rr "yes\n" "$ARC" apt
+t_eq "$RC" "0" "cross again: exit 0"
+t_grep 'apt: already done' "$OUT" "cross again: already done"
+t_nogrep 'apply this phase' "$OUT" "cross again: no prompt"
+
+# --- cross mode, a rewritten repository fails apt-get update -----------------------------
+
+# docker.list is new on this host: rolled back = removed.
+new_env crossfail --codename forky
+installed curl
+ARC="$(fx_archive "$E/a" --apt --codename trixie)"
+STUB_APT_FAIL_URL="$FX_APT_DOCKER_URL" STUB_INSTALLED="$E/installed.txt" rr "yes\n" "$ARC" apt
+t_eq "$RC" "0" "cross, repo fails: the phase still exits 0"
+t_nofile "$R/$A/sources.list.d/docker.list" "cross, repo fails: docker.list absent from the target"
+t_grep 'rolled back: sources.list.d/docker.list' "$OUT" "cross, repo fails: listed as rolled back"
+t_grep 'forky-security' "$R/$A/sources.list.d/extra.sources" "cross, repo fails: the other rewritten source stays"
+t_file "$R/$A/keyrings/docker.gpg" "cross, repo fails: keyrings stay"
+t_eq "$(grep -c '^apt-get update$' "$CALLS")" "2" "cross, repo fails: apt-get update run again after the rollback"
+t_grep '^apt-get -y .*dselect-upgrade' "$CALLS" "cross, repo fails: the rest is still installed"
+t_eq "$(section 'unavailable:' "$OUT")" "    docker-ce" "cross, repo fails: its package listed as unavailable"
+t_grep 'apt: done' "$OUT" "cross, repo fails: phase done"
+
+# docker.list already on this host (pointing at another mirror): the
+# overwritten file is put back from the phase's backup.
+new_env crossfail2 --codename forky
+printf 'deb https://mirror.example.org/docker forky stable\n' > "$R/$A/sources.list.d/docker.list"
+host_docker="$(stat -c '%a %s %Y' "$R/$A/sources.list.d/docker.list") $(sha256sum < "$R/$A/sources.list.d/docker.list")"
+ARC="$(fx_archive "$E/a" --apt --codename trixie)"
+STUB_APT_FAIL_URL="$FX_APT_DOCKER_URL" rr "yes\n" "$ARC" apt
+t_eq "$RC" "0" "cross, repo fails over a host file: exit 0"
+t_grep 'rolled back: sources.list.d/docker.list' "$OUT" "cross, repo fails over a host file: listed as rolled back"
+t_eq "$(stat -c '%a %s %Y' "$R/$A/sources.list.d/docker.list") $(sha256sum < "$R/$A/sources.list.d/docker.list")" \
+  "$host_docker" "cross, repo fails over a host file: the host's docker.list put back as it was"
+
+# An update error no rewritten source explains (here: in normal mode there
+# are none) is a failure; covered by "normal, update fails" above. In cross
+# mode, an error for a repository the phase did not rewrite fails too.
+new_env crossother --codename forky
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt --codename trixie)"
+STUB_APT_FAIL_URL="http://deb.debian.org/debian" rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "cross, a distribution repo fails: exit 2"
+t_eq "$(tree_state "$R")" "$before" "cross, a distribution repo fails: target identical to before"
+
+# --- cross mode, dpkg cannot answer: refuse before any write ------------------------------
+
+new_env crossdpkg --codename forky
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt --codename trixie)"
+STUB_DPKG_S_RC=2 rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "cross, dpkg fails: exit 2"
+t_grep 'package-owned' "$OUT" "cross, dpkg fails: says ownership could not be checked"
+t_nogrep 'apply this phase' "$OUT" "cross, dpkg fails: refused before the prompt"
+t_eq "$(tree_state "$R")" "$before" "cross, dpkg fails: target unchanged"
+
+# --- missing package list -------------------------------------------------------------------
+
+new_env nolist
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt --no-pkg-list)"
+rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "no package list: exit 2"
+t_grep 'no package list in archive' "$OUT" "no package list: says so"
+t_nogrep 'apply this phase' "$OUT" "no package list: refused before the prompt"
+t_eq "$(tree_state "$R")" "$before" "no package list: target unchanged"
+t_eq "$(ls -d "$B"/pre-restore/* 2>/dev/null | wc -l)" "0" "no package list: nothing written"
+t_nofile "$B/restore/$STEM" "no package list: staging tree removed"
+
+# --- no content leaks ------------------------------------------------------------------------
+
+t_nogrep "$FX_SENTINEL" "$ALL" "no run printed file contents or key bodies"
+t_nogrep 'KEYRING BODY|KEY BODY' "$ALL" "no run printed a keyring"
+
+t_done

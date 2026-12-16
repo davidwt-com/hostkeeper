@@ -894,6 +894,399 @@ rr_phase_root() { rr_run_phase root; }
 rr_cron_list() { rr_find_list var/spool/cron; }
 rr_phase_cron() { rr_run_phase cron; }
 
+# --- apt ---------------------------------------------------------------------
+
+# Packages that belong to the provider-built machine (kernel, bootloader,
+# cloud and network setup): never installed from the archive's list.
+RR_APT_NEVER=('linux-image-*' 'linux-headers-*' 'linux-modules-*' 'grub*' 'shim*' 'cloud-*'
+              'netplan*' 'ifupdown*' 'network-manager*' 'qemu-guest-agent' 'open-vm-tools*')
+RR_APT_RW=""        # cross mode: rewritten copies of the third-party sources, under $WORK
+RR_APT_RWLIST=""    # NUL list of those copies (paths relative to RR_APT_RW)
+RR_APT_SEL=""       # the filtered selection list, fed to dpkg --set-selections
+RR_APT_TODO=()      # filtered packages the host does not have installed yet
+RR_APT_KEPT=()      # cross mode: the archive's distribution sources/keyrings, not restored
+RR_APT_REVIEW=()    # cross mode: package-owned config that differs: not copied, listed
+
+# rr_pkg_filter < dpkg --get-selections output: "<name> install" for every
+# install line, minus RR_APT_NEVER (matched against the name without its
+# :arch qualifier). deinstall, purge and hold lines, comments, and anything
+# that is not a package name are dropped: the phase only ever installs.
+rr_pkg_filter() {
+  local name state rest g
+  while read -r name state rest || [[ -n "$name" ]]; do
+    [[ "$state" == install && -z "$rest" ]] || continue
+    [[ "$name" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9-]+)?$ ]] || continue
+    for g in "${RR_APT_NEVER[@]}"; do
+      # shellcheck disable=SC2053  # $g is a glob on purpose
+      if [[ "${name%%:*}" == $g ]]; then continue 2; fi
+    done
+    printf '%s install\n' "$name"
+  done
+}
+
+# rr_rewrite_codename <file> <old> <new>: print <file> with <old> replaced by
+# <new> wherever it is a whole token, bounded by the start or end of the
+# line, whitespace, / - : or ". So "trixie-security" and ".../trixie-backports/"
+# are rewritten and "trixieish" is not. In a deb822 *.sources file, Signed-By
+# lines and continuation lines are left alone: they hold a keyring path or an
+# inline key block, never a suite, and a key body must not be altered. The
+# names reach perl through the environment and are matched as literal text,
+# never as code or as a pattern.
+rr_rewrite_codename() {
+  local deb822=""
+  if [[ "$1" == *.sources ]]; then deb822=1; fi
+  RR_OLD=$2 RR_NEW=$3 RR_DEB822=$deb822 perl -pe '
+    BEGIN { $o = $ENV{RR_OLD}; $n = $ENV{RR_NEW}; $d = $ENV{RR_DEB822} }
+    next if $o eq "" || ($d && (/^[ \t]/ || /^signed-by:/i));
+    s{(?<![^\s/:"-])\Q$o\E(?![^\s/:"-])}{$n}g;' -- "$1"
+}
+
+# rr_apt_uris <file>: the repository URIs a sources file names: the URI of
+# each deb/deb-src line (after any [options] block), or every word of a
+# deb822 URIs field.
+rr_apt_uris() {
+  if [[ "$1" == *.sources ]]; then
+    awk 'tolower($0) ~ /^uris:/ { sub(/^[^:]*:/, ""); for (i = 1; i <= NF; i++) print $i }' "$1"
+  else
+    awk '$1 == "deb" || $1 == "deb-src" {
+           i = 2
+           if ($2 ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
+           if (i <= NF) print $i
+         }' "$1"
+  fi
+}
+
+# rr_apt_distro_source <rel>: 0 for a sources.list.d file that is the
+# distribution's own: debian.sources, or any *.sources file naming a
+# debian.org host. In cross mode the host's own copies of these stay.
+rr_apt_distro_source() {
+  local u h
+  [[ "$1" == etc/apt/sources.list.d/debian.sources ]] && return 0
+  [[ "$1" == *.sources && -f "$STAGE/$1" && ! -L "$STAGE/$1" ]] || return 1
+  while IFS= read -r u; do
+    [[ "$u" == *://* ]] || continue
+    h=${u#*://}; h=${h%%/*}; h=${h##*@}; h=${h%%:*}; h=${h,,}
+    if [[ "$h" == debian.org || "$h" == *.debian.org ]]; then return 0; fi
+  done < <(rr_apt_uris "$STAGE/$1")
+  return 1
+}
+
+# rr_apt_candidates: NUL list of every staged path the spec's apt paths
+# cover: sources.list*, and sources.list.d/, keyrings/, trusted.gpg.d/,
+# preferences.d/ and apt.conf.d/ with their contents. Never etc/apt itself
+# (its attributes are the host's), and nothing when etc or etc/apt is a
+# symlink in the archive.
+rr_apt_candidates() {
+  [[ -d "$STAGE/etc/apt" && ! -L "$STAGE/etc" && ! -L "$STAGE/etc/apt" ]] || return 0
+  (
+    cd "$STAGE" || exit 1
+    shopt -s nullglob
+    for p in etc/apt/sources.list*; do
+      if [[ "$p" != etc/apt/sources.list.d && ( -f "$p" || -L "$p" ) ]]; then printf '%s\0' "$p"; fi
+    done
+    for d in sources.list.d keyrings trusted.gpg.d preferences.d apt.conf.d; do
+      p=etc/apt/$d
+      if [[ -d "$p" && ! -L "$p" ]]; then find "$p" -print0; fi
+    done
+  )
+}
+
+# rr_apt_rewrite_copy <rel>: cross mode: a copy of the staged third-party
+# source under RR_APT_RW, with the codename rewritten. The staged file is
+# never modified. The copy keeps the staged file's owner, mode and mtime, so
+# a re-run compares equal once it is in place.
+rr_apt_rewrite_copy() {
+  local p=$1 dst="$RR_APT_RW/$1"
+  mkdir -p -- "${dst%/*}" || return 1
+  cp -a -- "$STAGE/$p" "$dst" || return 1
+  rr_rewrite_codename "$STAGE/$p" "$OLD_CODENAME" "$NEW_CODENAME" > "$dst" || return 1
+  touch -r "$STAGE/$p" -- "$dst" || return 1
+  printf '%s\0' "$p" >> "$RR_APT_RWLIST"
+}
+
+# rr_apt_installed: the names (without :arch) the host's dpkg selections
+# mark install or hold.
+rr_apt_installed() {
+  dpkg --get-selections < /dev/null \
+    | awk '$2 == "install" || $2 == "hold" { n = $1; sub(/:.*/, "", n); print n }'
+}
+
+# rr_apt_missing <installed-file>: the filtered packages not in it. (Keyed
+# on FILENAME, not NR == FNR: an empty installed-file must not swallow the
+# selection list.)
+rr_apt_missing() {
+  awk 'FILENAME == ARGV[1] { have[$1] = 1; next } { n = $1; sub(/:.*/, "", n); if (!(n in have)) print $1 }' \
+    "$1" "$RR_APT_SEL"
+}
+
+# rr_apt_list: the apt config paths to restore, through rsync from staging.
+#   - Normal mode: every candidate.
+#   - Cross mode: the archive's distribution sources (sources.list*, see
+#     rr_apt_distro_source) and debian-archive-* keyrings are dropped and
+#     listed as kept; third-party sources.list.d files (*.list, *.sources) are
+#     dropped here too, and restored instead from rewritten copies (see
+#     rr_apt_apply); an apt.conf.d/ or preferences.d/ file that differs and
+#     is package-owned on this host is dropped and listed for review, as the
+#     etc phase does. If dpkg cannot answer, the phase is refused.
+# Also computes the filtered selection list and what of it is not installed.
+# Messages go to stderr: stdout is the list.
+rr_apt_list() {
+  local p own
+  RR_APT_RW="$WORK/apt-rw" RR_APT_RWLIST="$WORK/apt-rw.list0" RR_APT_SEL="$WORK/apt.selections"
+  RR_APT_KEPT=() RR_APT_REVIEW=() RR_APT_TODO=()
+  rm -rf -- "$RR_APT_RW"
+  : > "$RR_APT_RWLIST"
+  if [[ "$MODE" == cross && ( -z "$OLD_CODENAME" || -z "$NEW_CODENAME" ) ]]; then
+    echo "apt: cross-release mode needs both release names to rewrite third-party sources (archive '$OLD_CODENAME', host '$NEW_CODENAME'); refusing the phase (nothing written)" >&2
+    return 1
+  fi
+
+  rr_pkg_filter < "$STAGE/pkg-selections.txt" > "$RR_APT_SEL" || return 1
+  if ! rr_apt_installed > "$WORK/apt.installed"; then
+    echo "apt: dpkg --get-selections FAILED; refusing the phase (nothing written)" >&2
+    return 1
+  fi
+  mapfile -t RR_APT_TODO < <(rr_apt_missing "$WORK/apt.installed")
+
+  while IFS= read -r -d '' p; do
+    if [[ "$MODE" == cross && ! ( -d "$STAGE/$p" && ! -L "$STAGE/$p" ) ]]; then
+      case "$p" in
+        etc/apt/sources.list.d/*)
+          if rr_apt_distro_source "$p"; then RR_APT_KEPT+=("$p"); continue; fi
+          if [[ -f "$STAGE/$p" && ! -L "$STAGE/$p" && "${p#etc/apt/sources.list.d/}" != */* \
+                && ( "$p" == *.list || "$p" == *.sources ) ]]; then
+            rr_apt_rewrite_copy "$p" || return 1
+            continue
+          fi ;;
+        etc/apt/sources.list*)
+          RR_APT_KEPT+=("$p"); continue ;;
+        etc/apt/keyrings/*|etc/apt/trusted.gpg.d/*)
+          if [[ "${p##*/}" == debian-archive-* ]]; then RR_APT_KEPT+=("$p"); continue; fi ;;
+        etc/apt/apt.conf.d/*|etc/apt/preferences.d/*)
+          if ! rr_etc_same "$p"; then
+            own=0
+            rr_is_pkg_owned "/$p" || own=$?
+            if (( own == 2 )); then
+              echo "apt: dpkg could not say whether /$(rr_log_name "$p") is package-owned; refusing the phase (nothing written)" >&2
+              return 1
+            fi
+            if (( own == 0 )); then RR_APT_REVIEW+=("$p"); continue; fi
+          fi ;;
+      esac
+    fi
+    printf '%s\0' "$p"
+  done < <(rr_apt_candidates | LC_ALL=C sort -zu)
+}
+
+# rr_apt_show_rewritten: each repository line the rewrite changed, as it will
+# be written. Comment lines are never shown, and the rewrite never touches
+# key lines, so no key material can appear. A user:password@ in a URL is
+# masked all the same.
+rr_apt_show_rewritten() {
+  local p out
+  out="$(
+    while IFS= read -r -d '' p; do
+      RR_NAME="${p#etc/apt/}" perl -e '
+        sub esc { my $s = shift; $s =~ s/([\x00-\x1f\\])/sprintf("\\#%03o", ord $1)/ge; $s }
+        open(my $a, "<", $ARGV[0]) or exit 1;
+        open(my $b, "<", $ARGV[1]) or exit 1;
+        while (defined(my $x = <$a>)) {
+          my $y = <$b>;
+          last unless defined $y;
+          next if $x eq $y || $x =~ /^\s*#/;
+          chomp $y;
+          $y =~ s{://[^/\s\@]*\@}{://***@}g;
+          print "    ", esc($ENV{RR_NAME}), ": ", esc($y), "\n";
+        }' -- "$STAGE/$p" "$RR_APT_RW/$p" || exit 1
+    done < "$RR_APT_RWLIST"
+  )" || return 1
+  [[ -n "$out" ]] || return 0
+  echo "  rewritten for $NEW_CODENAME: (each changed repository line, as it will be written)"
+  printf '%s\n' "$out"
+}
+
+# rr_apt_preview: after the itemized config changes: the rewritten
+# third-party sources (itemized, then their changed lines), the kept and
+# review-by-hand paths (not counted), and the packages that would be
+# installed (each one counted).
+rr_apt_preview() {
+  local n=$PREVIEW_COUNT p r
+  local -a rw=()
+  # The rewritten copies stay out of any directory the engine refused (a
+  # symlinked sources.list.d on this host): rsync would write through it.
+  while IFS= read -r -d '' p; do
+    for r in "${RR_PRUNED[@]}"; do
+      if [[ "$p" == "$r"/* ]]; then continue 2; fi
+    done
+    rw+=("$p")
+  done < "$RR_APT_RWLIST"
+  : > "$RR_APT_RWLIST"
+  if [[ ${#rw[@]} -gt 0 ]]; then printf '%s\0' "${rw[@]}" > "$RR_APT_RWLIST"; fi
+  if [[ -s "$RR_APT_RWLIST" ]]; then
+    rr_preview apt "$RR_APT_RWLIST" "$RR_APT_RW" "$ROOT" || return 1
+    n=$((n + PREVIEW_COUNT))
+    rr_apt_show_rewritten || return 1
+  fi
+  PREVIEW_COUNT=$n
+
+  if [[ ${#RR_APT_KEPT[@]} -gt 0 ]]; then
+    echo "  kept: this host's own distribution sources and keyrings stay; the archive's are not restored"
+    for p in "${RR_APT_KEPT[@]}"; do echo "    $(rr_log_name "$p")"; done
+  fi
+  if [[ ${#RR_APT_REVIEW[@]} -gt 0 ]]; then
+    echo "  review by hand: package-owned on this host and different in the archive; not copied"
+    for p in "${RR_APT_REVIEW[@]}"; do echo "    $(rr_log_name "$p")"; done
+  fi
+  if [[ ${#RR_APT_TODO[@]} -gt 0 ]]; then
+    echo "  packages to install (${#RR_APT_TODO[@]}; kernel, bootloader, cloud and network packages left out):"
+    printf '    %s\n' "${RR_APT_TODO[@]}"
+    PREVIEW_COUNT=$((PREVIEW_COUNT + ${#RR_APT_TODO[@]}))
+  fi
+  return 0
+}
+
+# rr_apt_update <out>: apt-get update, its output kept in <out> and shown
+# indented (a user:password@ in a URL masked). 0 only when it exited 0 and
+# printed no E: line.
+rr_apt_update() {
+  local rc=0
+  echo "apt: apt-get update"
+  apt-get update < /dev/null > "$1" 2>&1 || rc=$?
+  sed -E 's#://[^/[:space:]@]*@#://***@#g; s/^/    /' "$1"
+  (( rc == 0 )) && ! grep -q '^E:' "$1"
+}
+
+# rr_apt_undo_file <rel>: put back one file this phase wrote: the host's
+# copy from the phase's backup, or nothing (the file removed) when the
+# phase created it. Fails when the phase only changed its attributes, as
+# then the content apt read was the host's own.
+rr_apt_undo_file() {
+  local p=$1 t="${ROOT%/}/$1" bak="$PRE_DIR/apt/$1"
+  if [[ -f "$bak" || -L "$bak" ]]; then
+    rm -f -- "$t" && cp -a -- "$bak" "$t"
+  elif rr_log_created "$PRE_DIR/apt.log" | grep -qzxF -- "f$p"; then
+    rm -f -- "$t"
+  else
+    return 1
+  fi
+}
+
+# rr_apt_drop_failed <update-output>: cross mode. Every apt-get update error
+# that names a URL ("E: ..." and "W: Failed to fetch ...") must name a
+# repository of a third-party source this phase rewrote (its content
+# changed). Each such file alone is put back as it was and listed; the
+# packages from it then show as unavailable. An error no rewritten source
+# explains returns 1, and the whole phase fails.
+rr_apt_drop_failed() {
+  local line url p u i hit any=0
+  local -a files=() uris=()
+  local -A drop=()
+  while IFS= read -r -d '' p; do
+    cmp -s -- "$STAGE/$p" "$RR_APT_RW/$p" && continue
+    while IFS= read -r u; do
+      [[ "$u" == *://* ]] || continue
+      files+=("$p"); uris+=("${u%/}")
+    done < <(rr_apt_uris "$RR_APT_RW/$p")
+  done < "$RR_APT_RWLIST"
+  while IFS= read -r line; do
+    [[ "$line" == E:* || "$line" == "W: Failed to fetch"* ]] || continue
+    while IFS= read -r url; do
+      hit=0
+      for i in "${!uris[@]}"; do
+        u=${uris[i]}
+        if [[ "$url" == "$u" || "$url" == "$u"/* ]]; then drop[${files[i]}]=1; hit=1; fi
+      done
+      if (( hit == 0 )); then return 1; fi
+      any=1
+    done < <(grep -oE "[a-z][a-z0-9+.-]*://[^][:space:]'\"]+" <<< "$line")
+  done < "$1"
+  (( any == 1 )) || return 1
+  for p in "${!drop[@]}"; do
+    if ! rr_apt_undo_file "$p"; then
+      echo "apt: could not take back $(rr_log_name "$p")" >&2
+      return 1
+    fi
+    echo "  rolled back: $(rr_log_name "${p#etc/apt/}") (apt-get update failed for its repository; its packages are left out)"
+  done
+}
+
+# rr_apt_apply: after the engine restored the config files: the rewritten
+# third-party sources (cross mode, into the same backup dir and log, so a
+# rollback covers them), then apt-get update (in cross mode a rewritten
+# repository that fails is taken back on its own and update runs again),
+# apt's package list merged into dpkg's (without it --set-selections drops
+# packages this fresh system has never seen), the filtered selections, and
+# dselect-upgrade. dpkg --clear-selections is never run, and only install
+# lines are fed in, so this only ever installs. Nothing reads the operator's
+# stdin. A conffile the phase restored before its package was installed
+# (apt.conf.d/50unattended-upgrades) would make dpkg prompt: confold keeps
+# the restored one, confdef takes the default where there is one.
+rr_apt_apply() {
+  local out="$WORK/apt-update.out"
+  if [[ -s "$RR_APT_RWLIST" ]]; then rr_apply apt "$RR_APT_RWLIST" "$RR_APT_RW" "$ROOT" || return 1; fi
+  if ! rr_apt_update "$out"; then
+    if [[ "$MODE" != cross ]] || ! rr_apt_drop_failed "$out" || ! rr_apt_update "$out"; then
+      echo "apt: apt-get update FAILED; nothing was installed" >&2
+      return 1
+    fi
+  fi
+  echo "apt: apt-cache dumpavail | dpkg --merge-avail"
+  if ! apt-cache dumpavail < /dev/null > "$WORK/apt.avail"; then
+    echo "apt: apt-cache dumpavail FAILED; nothing was installed" >&2
+    return 1
+  fi
+  if ! dpkg --merge-avail < "$WORK/apt.avail"; then
+    echo "apt: dpkg --merge-avail FAILED; nothing was installed" >&2
+    return 1
+  fi
+  rm -f -- "$WORK/apt.avail"
+  if ! dpkg --set-selections < "$RR_APT_SEL"; then
+    echo "apt: dpkg --set-selections FAILED; nothing was installed" >&2
+    return 1
+  fi
+  echo "apt: apt-get -y dselect-upgrade"
+  if ! DEBIAN_FRONTEND=noninteractive apt-get -y dselect-upgrade \
+         -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold < /dev/null; then
+    echo "apt: apt-get dselect-upgrade FAILED; packages it installed stay installed" >&2
+    return 1
+  fi
+}
+
+# rr_apt_check: done when every filtered package is installed, or is listed
+# by name as unavailable (no candidate on this release, or its repository
+# was rolled back). Unavailable packages are reported, not a failure.
+rr_apt_check() {
+  local -a missing=()
+  if ! rr_apt_installed > "$WORK/apt.installed"; then
+    echo "apt: check FAILED: dpkg --get-selections" >&2
+    return 1
+  fi
+  mapfile -t missing < <(rr_apt_missing "$WORK/apt.installed")
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "  unavailable: (from the archive's list, not installed: apt has no candidate for them here)"
+    printf '    %s\n' "${missing[@]}"
+  fi
+  return 0
+}
+
+# rr_apt_rolledback: after a rollback, apt's lists are refreshed so they
+# match the sources that are back.
+rr_apt_rolledback() {
+  rr_apt_update "$WORK/apt-update.out" && return 0
+  echo "apt: apt-get update after the rollback FAILED" >&2
+  return 1
+}
+
+# rr_phase_apt: refuses, before anything is shown or written, an archive
+# without the package list.
+rr_phase_apt() {
+  if [[ ! -f "$STAGE/pkg-selections.txt" || -L "$STAGE/pkg-selections.txt" ]]; then
+    echo "apt: no package list in archive (pkg-selections.txt); refusing the phase, nothing written" >&2
+    exit 2
+  fi
+  rr_run_phase apt
+}
+
 # --- etc ---------------------------------------------------------------------
 
 # The spec's /etc allowlist, relative to etc/. A trailing "/" means the
