@@ -449,6 +449,25 @@ t_nogrep 'refused' "$OUT" "lostfound: nothing refused"
 t_file "$R/home/lost+found/lost+found.txt" "lostfound: restored"
 t_grep '^home: done' "$OUT" "lostfound: phase done"
 
+# The refusal pass needs a second (--numeric-owner) listing. If that fails,
+# the phase must stop before any write, not restore every home unjudged.
+new_env tarfail --accounts
+ARC="$(fx_archive "$E/a" --accounts --home-owner dave dave:1003 dave:1003)"
+TF="$E/tarbin"
+mkdir -p "$TF"
+printf '#!/usr/bin/env bash\nfor a in "$@"; do [[ "$a" == --numeric-owner ]] && exit 2; done\nexec %q "$@"\n' \
+  "$(command -v tar)" > "$TF/tar"
+chmod 755 "$TF/tar"
+before="$(tree_state "$R")"
+N=$((N + 1)); OUT="$T_TMP/out.$N.txt"
+printf 'yes\n' | ROOT="$R" PATH="$TF:$BIN:$PATH" fakeroot -- bash "$RUNNER" --root "$R" --backup-root "$B" "$ARC" home \
+  > "$OUT" 2>&1
+RC=$?; cat "$OUT" >> "$ALL"
+t_eq "$RC" "2" "tarfail: exit 2"
+t_grep 'home: could not list the archive' "$OUT" "tarfail: says the listing failed"
+t_nogrep 'apply this phase' "$OUT" "tarfail: no prompt"
+t_eq "$(tree_state "$R")" "$before" "tarfail: nothing written"
+
 # --- no content leaks -------------------------------------------------------
 
 t_nogrep "$FX_SENTINEL" "$ALL" "no run printed file contents or key bodies"

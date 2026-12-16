@@ -932,6 +932,12 @@ rr_home_refusals() {
     LC_ALL=C tar -tvzf "$ARCHIVE" --numeric-owner 2> /dev/null \
       | awk 'NF == 6 && substr($1, 1, 1) == "d" && $6 ~ /^home\/[^\/]+\/$/ { print $6 " " $2 }'
   )" || return 1
+  # The homes to judge, listed with their status checked: a home this loop
+  # never saw would not be refused, yet rr_account_list would still list it.
+  (
+    set -o pipefail
+    cd "$STAGE" && find home -mindepth 1 -maxdepth 1 -type d -print0 | sort -z
+  ) > "$WORK/home.tops" || return 1
   while IFS= read -r -d '' h; do
     why=""
     hn="$(printf '%s\n' "$RR_MEMBERS" | RR_H="$h/" awk '$1 == "o" && $2 == ENVIRON["RR_H"] { print $3; exit }')"
@@ -941,7 +947,7 @@ rr_home_refusals() {
     if [[ -f "$STAGE/etc/passwd" && ! -L "$STAGE/etc/passwd" ]]; then
       claim="$(RR_H="/$h" awk -F: -v lo="$RR_ACC_UID_MIN" -v hi="$RR_ACC_UID_MAX" '
                  ($6 == ENVIRON["RR_H"] || $6 == ENVIRON["RR_H"] "/") && $3 ~ /^[0-9]+$/ \
-                   && $3 + 0 >= lo && $3 + 0 <= hi { print $1; exit }' "$STAGE/etc/passwd")"
+                   && $3 + 0 >= lo && $3 + 0 <= hi { print $1; exit }' "$STAGE/etc/passwd")" || return 1
     fi
     cu=""
     if [[ -n "$claim" ]]; then cu="${RR_HU[$claim]:-}"; fi
@@ -956,7 +962,7 @@ rr_home_refusals() {
       why="its group is not on this host"
     fi
     if [[ -n "$why" ]]; then RR_HOME_REFUSED+=("$h") RR_HOME_WHY+=("$why"); fi
-  done < <(cd "$STAGE" && find home -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+  done < "$WORK/home.tops"
   if (( ${#RR_HOME_REFUSED[@]} > 0 )); then
     RR_INCOMPLETE="${#RR_HOME_REFUSED[@]} home(s) not restored"
   fi
@@ -972,8 +978,10 @@ rr_home_drop_refused() {
     print "$_\0" unless m{^(home/[^/]+)} && $r{$1};' -- "${RR_HOME_REFUSED[@]}"
 }
 
+# A failed refusal pass must fail the list hook (exit 2, nothing written):
+# otherwise nothing would be refused and every staged home restored.
 rr_home_list() {
-  rr_home_refusals
+  rr_home_refusals || return 1
   rr_account_list home | rr_home_drop_refused
 }
 rr_home_preview() {
