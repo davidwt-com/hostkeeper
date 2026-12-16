@@ -121,18 +121,43 @@ rr "" "$ARC_N" home
 refused "no os-release"
 t_grep 'os-release' "$OUT" "no os-release: says why"
 
-# A real Debian host archives etc/os-release as a symlink into usr/lib, which
-# host-backup does not include: refuse with that reason, not a crash.
+# A symlinked etc/os-release (as a real Debian host archives it) with nothing
+# else to go on: refuse, naming what was missing.
 ARC_S="$(fx_archive "$E/s" --os-release-symlink)"
 rr "" "$ARC_S" home
-refused "os-release symlink"
-t_grep 'symlink' "$OUT" "os-release symlink: says why"
+refused "os-release symlink, no fallback"
+t_grep 'symlink' "$OUT" "os-release symlink, no fallback: says etc/os-release is a symlink"
+t_grep 'debian_version' "$OUT" "os-release symlink, no fallback: names the missing fallbacks"
 
-# With usr/lib/os-release present too, the release is read from there.
-new_env usrlib
-ARC="$(fx_archive "$E/a" --os-release-symlink --usr-lib-os-release)"
-rr "" "$ARC" cron
-t_eq "$RC" "0" "os-release via usr/lib: accepted"
+# debian_version present but no apt sources to read the codename from.
+ARC_D="$(fx_archive "$E/d" --no-os-release --debian-version)"
+rr "" "$ARC_D" home
+refused "debian_version without sources"
+t_grep 'sources' "$OUT" "debian_version without sources: names the missing sources"
+
+# --- release detection fallback chain ----------------------------------------
+
+# release_ok <label> <want-mode> <fx_archive flags...>: the release is read and
+# the run proceeds (cron, EOF answer) in the expected mode.
+release_ok() {
+  local label=$1 want=$2; shift 2
+  ARC="$(fx_archive "$E/$label" "$@")"
+  rr "" "$ARC" cron
+  t_eq "$RC" "0" "release via $label: accepted"
+  t_grep "^mode: $want;" "$OUT" "release via $label: $want mode"
+}
+
+new_env release
+release_ok usr-lib normal --os-release-symlink --usr-lib-os-release
+release_ok lsb-release normal --os-release-symlink --lsb-release
+t_grep 'lsb-release' "$OUT" "release via lsb-release: says where it came from"
+release_ok real-debian normal --os-release-symlink --debian-version --debian-sources
+t_grep 'debian trixie' "$OUT" "release via debian_version + debian.sources: debian trixie"
+release_ok sources-list normal --no-os-release --debian-version --sources-list
+release_ok real-debian-cross cross --os-release-symlink --debian-version --debian-sources --codename bookworm
+t_grep 'CROSS-RELEASE.*bookworm.*trixie' "$OUT" "release via debian.sources: codename read, not assumed"
+release_ok sources-list-cross cross --no-os-release --debian-version --sources-list --codename bookworm
+t_grep 'CROSS-RELEASE.*bookworm.*trixie' "$OUT" "release via sources.list: suffix stripped from the first deb line"
 
 # --- staging + home with yes -----------------------------------------------
 
@@ -144,7 +169,12 @@ echo "carol outside" > "$E/outside-carol-ssh/untouched"
 echo "bob outside" > "$E/outside-bob-keys"
 ln -s "$E/outside-bob-keys" "$R/home/bob/.ssh/authorized_keys"
 ln -s "$E/outside-carol-ssh" "$R/home/carol/.ssh"
-outside_before="$(tree_state "$E/outside-carol-ssh"; sha256sum < "$E/outside-bob-keys")"
+# Any directory the archive holds that is a symlink on the host is refused
+# and left alone, not replaced by a real directory.
+mkdir -p "$E/outside-media"
+echo "media outside" > "$E/outside-media/untouched"
+ln -s "$E/outside-media" "$R/home/alice/media"
+outside_before="$(tree_state "$E/outside-carol-ssh"; tree_state "$E/outside-media"; sha256sum < "$E/outside-bob-keys")"
 
 ARC="$(fx_archive "$E/a")"
 rr "yes\n" "$ARC" home
@@ -184,10 +214,25 @@ t_nogrep 'AAAA' "$OUT" "keys: preview shows no key body"
 
 t_eq "$(readlink "$R/home/bob/.ssh/authorized_keys")" "$E/outside-bob-keys" "symlinked keys file: still the same symlink"
 t_eq "$(readlink "$R/home/carol/.ssh")" "$E/outside-carol-ssh" "symlinked .ssh: still the same symlink"
-t_eq "$(tree_state "$E/outside-carol-ssh"; sha256sum < "$E/outside-bob-keys")" "$outside_before" \
-  "symlink targets untouched"
+t_eq "$(readlink "$R/home/alice/media")" "$E/outside-media" "symlinked dir: still the same symlink"
+t_eq "$(tree_state "$E/outside-carol-ssh"; tree_state "$E/outside-media"; sha256sum < "$E/outside-bob-keys")" \
+  "$outside_before" "symlink targets untouched"
+t_nofile "${PRE}home/home/alice/media" "symlinked dir: not replaced (no backup of the link)"
 t_grep 'refused: home/bob/\.ssh/authorized_keys is a symlink' "$OUT" "symlinked keys file: refused and listed"
 t_grep 'refused: home/carol/\.ssh is a symlink' "$OUT" "symlinked .ssh: refused and listed"
+t_grep 'refused: home/alice/media is a symlink' "$OUT" "symlinked dir: refused and listed"
+
+# A quoted option that itself holds "type AAAA..." (one with an escaped quote)
+t_eq "$(grep -c FAKEOPT1 "$KEYS")" "1" "keys: option holding a type+body pair: real key appended"
+t_eq "$(grep -c FAKEOPT2 "$KEYS")" "1" "keys: same option text, different key: not deduplicated"
+t_grep '^ *key \+ alice ssh-ed25519 alice@fake1$' "$OUT" "keys: quoted option skipped like sshd does"
+t_grep '^ *key \+ alice ssh-ed25519 alice@fake2$' "$OUT" "keys: escaped quote inside an option honoured"
+
+# The second login-keys file sshd reads by default: merged, never replaced.
+KEYS2="$R/home/alice/.ssh/authorized_keys2"
+t_eq "$(grep -c K2HOST "$KEYS2")" "1" "keys2: host key kept"
+t_eq "$(grep -c K2ARCH "$KEYS2")" "1" "keys2: archive-only key appended once"
+t_grep '^ *key \+ alice ssh-ed25519 alice@k2old \(authorized_keys2\)$' "$OUT" "keys2: previewed with its file named"
 
 # Running home again: nothing to change, so no prompt and no stdin read.
 ARC="$(fx_archive "$E/a2")"
@@ -204,6 +249,25 @@ t_grep 'home: already done' "$OUT" "home again: already done"
 t_nogrep 'apply this phase' "$OUT" "home again: no prompt"
 t_eq "$(cat "$E/leftover")" "yes" "home again: stdin not read"
 t_eq "$(grep -c ARCHONLY "$KEYS")" "1" "keys again: nothing appended"
+t_eq "$(grep -c K2ARCH "$KEYS2")" "1" "keys2 again: nothing appended"
+
+# --- an existing keys file keeps its owner and mode ----------------------------
+
+# Ownership under fakeroot is only visible inside a session, so this run
+# shares a saved fakeroot state with the setup and the check.
+new_env keyown
+KEYS="$R/home/alice/.ssh/authorized_keys"
+FRS="$E/fakeroot.state"
+# Both inside the session: fakeroot's saved state records the mode too.
+fakeroot -s "$FRS" -- sh -c 'chown 4242:4343 "$1" && chmod 640 "$1"' sh "$KEYS"
+ARC="$(fx_archive "$E/a")"
+N=$((N + 1)); OUT="$T_TMP/out.$N.txt"
+printf 'yes\n' | ROOT="$R" PATH="$BIN:$PATH" fakeroot -i "$FRS" -s "$FRS" -- \
+  bash "$RUNNER" --root "$R" --backup-root "$B" "$ARC" home > "$OUT" 2>&1
+RC=$?; cat "$OUT" >> "$ALL"
+t_eq "$RC" "0" "keyown: exit 0"
+t_eq "$(grep -c ARCHONLY "$KEYS")" "1" "keyown: key appended"
+t_eq "$(fakeroot -i "$FRS" -- stat -c '%u:%g %a' "$KEYS")" "4242:4343 640" "keyown: existing file keeps owner and mode"
 
 # --- answering no ----------------------------------------------------------
 
@@ -245,10 +309,15 @@ t_grep 'CROSS-RELEASE.*trixie.*forky' "$OUT" "cross: banner names both releases"
 # --- sbin, and rollback of a failing check -----------------------------------
 
 new_env sbin
+# host-backup does not archive usr/, usr/local/, var/ or var/spool/, so they
+# are staged with the runner's private mode: it must never reach the host.
+ancestors() { stat -c '%n %a' "$R/usr" "$R/usr/local" "$R/var" "$R/var/spool"; }
+anc_before="$(ancestors)"
 ARC="$(fx_archive "$E/a")"
-rr "yes\n" "$ARC" sbin
+rr "yes\nyes\n" "$ARC" sbin cron
 t_eq "$RC" "0" "sbin: exit 0"
 t_grep 'sbin: check ok' "$OUT" "sbin: check passes"
+t_eq "$(ancestors)" "$anc_before" "sbin+cron: modes of unarchived parent dirs unchanged"
 t_grep 'tool v2' "$R/usr/local/sbin/hk-tool" "sbin: wrapper restored"
 t_file "$R/usr/local/sbin/host-only" "sbin: host-only file survives"
 

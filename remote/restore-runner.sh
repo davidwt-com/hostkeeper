@@ -40,6 +40,14 @@
 # must return nonzero themselves on failure. The current list is in $RR_LIST.
 
 RR_PHASES=(apt accounts sbin etc home root cron projects services)
+# Archive members release detection may read (see rr_archive_release).
+RR_RELEASE_FILES=(etc/os-release usr/lib/os-release etc/lsb-release etc/debian_version
+                  etc/apt/sources.list.d/debian.sources etc/apt/sources.list)
+# The login-keys files sshd reads by default (AuthorizedKeysFile): merged,
+# never replaced.
+RR_KEY_FILES=(authorized_keys authorized_keys2)
+RR_MEMBERS=""
+RR_RELEASE_FROM=""
 
 ROOT=/
 BACKUP_ROOT=/var/backups/hostkeeper
@@ -110,7 +118,15 @@ rr_check_name() {
   [[ "$ARC_NAME" =~ ^[0-9]{8}-[0-9]{6}\.tar\.gz$ ]] \
     || rr_refuse "bad archive name '$ARC_NAME' (expected YYYYMMDD-HHMMSS.tar.gz)"
   [[ -f "$ARCHIVE" ]] || rr_refuse "no such archive: $ARCHIVE"
-  tar -tzf "$ARCHIVE" > /dev/null 2>&1 || rr_refuse "archive is not a readable tar.gz: $ARCHIVE"
+  # One full read proves the archive is readable and notes the type ("-" =
+  # regular file) of the members release detection may need.
+  RR_MEMBERS="$(
+    set -o pipefail
+    LC_ALL=C tar -tvzf "$ARCHIVE" 2> /dev/null \
+      | awk -v want="${RR_RELEASE_FILES[*]}" '
+          BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) c[w[i]] = 1 }
+          ($6 in c) { print substr($1, 1, 1) " " $6 }'
+  )" || rr_refuse "archive is not a readable tar.gz: $ARCHIVE"
   STAGE="$BACKUP_ROOT/restore/${ARC_NAME%.tar.gz}"
   # The pid keeps two runs started in the same second apart.
   RUN_TS="$(date +%Y%m%d-%H%M%S)-$$"
@@ -131,30 +147,85 @@ rr_os_field() {
   done <<< "$2"
 }
 
-# rr_release_check: compare the archive's os-release with the host's. Reads
-# the archive as a stream, so a refusal here has written nothing. Like
-# os-release(5), etc/os-release wins and usr/lib/os-release is the fallback.
-rr_release_check() {
-  local arc_txt host_txt
-  arc_txt="$(tar -xzOf "$ARCHIVE" etc/os-release 2> /dev/null || true)"
-  if [[ -z "$arc_txt" ]]; then
-    arc_txt="$(tar -xzOf "$ARCHIVE" usr/lib/os-release 2> /dev/null || true)"
-  fi
-  if [[ -z "$arc_txt" ]]; then
-    if tar -tvzf "$ARCHIVE" etc/os-release 2> /dev/null | grep -q -- ' -> '; then
-      rr_refuse "etc/os-release in the archive is a symlink and its target is not in the archive; cannot tell which release the archive came from"
+# rr_member_file <name>: 0 when the archive holds <name> as a regular file.
+rr_member_file() { [[ $'\n'"$RR_MEMBERS"$'\n' == *$'\n'"- $1"$'\n'* ]]; }
+
+# rr_member_text <name>: the member's contents (read from the archive stream;
+# nothing is written).
+rr_member_text() { tar -xzOf "$ARCHIVE" "$1" 2> /dev/null || true; }
+
+# rr_archive_release: sets OLD_ID, OLD_CODENAME and RR_RELEASE_FROM from the
+# archive, trying in order (controller ruling):
+#   1. etc/os-release, if a regular file. A real Debian host's is a symlink
+#      into usr/lib, which host-backup does not archive.
+#   2. usr/lib/os-release
+#   3. etc/lsb-release (DISTRIB_ID lowercased, DISTRIB_CODENAME)
+#   4. etc/debian_version => debian; the codename is the first suite in
+#      etc/apt/sources.list.d/debian.sources, else the suite of the first
+#      "deb " line in etc/apt/sources.list, minus -updates/-security/-backports
+# and refuses when none applies. The archive is read as a stream, so a
+# refusal here has written nothing.
+rr_archive_release() {
+  local f txt suite
+  for f in etc/os-release usr/lib/os-release; do
+    if rr_member_file "$f"; then
+      txt="$(rr_member_text "$f")"
+      OLD_ID="$(rr_os_field ID "$txt")"
+      OLD_CODENAME="$(rr_os_field VERSION_CODENAME "$txt")"
+      RR_RELEASE_FROM=$f
+      return 0
     fi
-    rr_refuse "the archive has no etc/os-release; cannot tell which release it came from"
+  done
+  if rr_member_file etc/lsb-release; then
+    txt="$(rr_member_text etc/lsb-release)"
+    OLD_ID="$(rr_os_field DISTRIB_ID "$txt")"
+    OLD_ID="${OLD_ID,,}"
+    OLD_CODENAME="$(rr_os_field DISTRIB_CODENAME "$txt")"
+    RR_RELEASE_FROM=etc/lsb-release
+    return 0
   fi
+  if rr_member_file etc/debian_version; then
+    OLD_ID=debian
+    suite=""
+    if rr_member_file etc/apt/sources.list.d/debian.sources; then
+      suite="$(rr_member_text etc/apt/sources.list.d/debian.sources \
+        | awk 'tolower($1) == "suites:" { print $2; exit }')"
+      RR_RELEASE_FROM="etc/debian_version + etc/apt/sources.list.d/debian.sources"
+    elif rr_member_file etc/apt/sources.list; then
+      # deb [options] URI suite components; the options block may span tokens.
+      suite="$(rr_member_text etc/apt/sources.list | awk '
+        $1 == "deb" {
+          i = 2
+          if ($2 ~ /^\[/) { while (i <= NF && $i !~ /\]$/) i++; i++ }
+          print $(i + 1); exit
+        }')"
+      RR_RELEASE_FROM="etc/debian_version + etc/apt/sources.list"
+    fi
+    suite="$(sed -E 's/-(updates|security|backports)$//' <<< "$suite")"
+    [[ -n "$suite" ]] || rr_refuse "the archive has etc/debian_version but no apt source naming a suite (etc/apt/sources.list.d/debian.sources, etc/apt/sources.list); cannot tell which release it came from"
+    OLD_CODENAME=$suite
+    return 0
+  fi
+  local why="no etc/os-release"
+  if [[ $'\n'"$RR_MEMBERS"$'\n' == *$'\n'"l etc/os-release"$'\n'* ]]; then
+    why="etc/os-release is a symlink whose target is not in the archive"
+  fi
+  rr_refuse "cannot tell which release the archive came from: $why, and no usr/lib/os-release, etc/lsb-release or etc/debian_version"
+}
+
+# rr_release_check: compare the archive's release with the host's. The host
+# reads its own os-release normally (following the symlink: it is the live
+# host's file under ROOT).
+rr_release_check() {
+  local host_txt
+  rr_archive_release
   host_txt="$(cat "$ROOT/etc/os-release" 2> /dev/null || cat "$ROOT/usr/lib/os-release" 2> /dev/null || true)"
   [[ -n "$host_txt" ]] || rr_refuse "this host has no os-release"
-
-  OLD_ID="$(rr_os_field ID "$arc_txt")"
   NEW_ID="$(rr_os_field ID "$host_txt")"
-  OLD_CODENAME="$(rr_os_field VERSION_CODENAME "$arc_txt")"
   NEW_CODENAME="$(rr_os_field VERSION_CODENAME "$host_txt")"
-  [[ -n "$OLD_ID" ]] || rr_refuse "the archive's os-release has no ID"
+  [[ -n "$OLD_ID" ]] || rr_refuse "the archive's $RR_RELEASE_FROM has no distribution ID"
   [[ -n "$NEW_ID" ]] || rr_refuse "this host's os-release has no ID"
+  echo "release: archive $OLD_ID ${OLD_CODENAME:-?} (from $RR_RELEASE_FROM); host $NEW_ID ${NEW_CODENAME:-?}"
 
   if [[ "$OLD_ID" != "$NEW_ID" ]]; then
     rr_refuse "other distribution: the archive is from '$OLD_ID', this host runs '$NEW_ID'. Restore is not supported across distributions; use the archive as reference for a manual rebuild."
@@ -237,15 +308,50 @@ rr_rel() {
   fi
 }
 
+# rr_rsync <args...>: rsync as every phase uses it.
+# -O: directory times are not restored, so a later write into a directory
+#     (the key merge) does not make the next run see a change.
+# --no-implied-dirs: only listed paths carry attributes to the target. The
+#     parents of a listed path (usr/, usr/local/, var/spool/ ... which
+#     host-backup does not archive) exist in staging only as extraction made
+#     them, at this runner's private 0700; without this, rsync would push
+#     that mode onto the host's /usr, /var and the rest.
+# umask 022: should a parent be missing on the target after all, rsync
+#     creates it 0755, not with the runner's 0700.
+rr_rsync() { (umask 022 && rsync -a -O --checksum --no-implied-dirs --from0 "$@"); }
+
+# rr_prune_symlinked_dirs <list0> <src> <dst>: drop every listed directory
+# that is a symlink at the target, with everything under it, and print it as
+# refused. rsync would otherwise delete the link and put a real directory in
+# its place, hiding the host's data behind it; following it instead (-K)
+# would write wherever it points. Neither is acceptable.
+rr_prune_symlinked_dirs() {
+  local list=$1 src="${2%/}" dst="${3%/}" p r tmp
+  local -a refused=()
+  while IFS= read -r -d '' p; do
+    if [[ -d "$src/$p" && ! -L "$src/$p" && -L "$dst/$p" ]]; then refused+=("$p"); fi
+  done < "$list"
+  [[ ${#refused[@]} -gt 0 ]] || return 0
+  for r in "${refused[@]}"; do
+    echo "  refused: $(rr_log_name "$r") is a symlink on this host; left untouched, nothing restored under it"
+  done
+  tmp="$(mktemp "$WORK/prune.XXXXXX")" || return 1
+  while IFS= read -r -d '' p; do
+    for r in "${refused[@]}"; do
+      if [[ "$p" == "$r" || "$p" == "$r"/* ]]; then continue 2; fi
+    done
+    printf '%s\0' "$p"
+  done < "$list" > "$tmp" || return 1
+  mv -f -- "$tmp" "$list"
+}
+
 # rr_preview <phase> <list0> <src> <dst>: itemized changes (paths and change
 # flags only) of copying the listed paths from src to dst. Sets PREVIEW_COUNT.
-# -O: directory times are not restored, so a later write into a directory
-# (the key merge) does not make the next run see a change.
 rr_preview() {
   local phase=$1 list=$2 src=$3 dst=$4 rel out
   rel="$(rr_rel "$dst")" || return 1
   out="$(mktemp "$WORK/$phase.preview.XXXXXX")"
-  rsync -a -n -O --checksum --from0 --files-from="$list" \
+  rr_rsync -n --files-from="$list" \
     --out-format="%i ${rel//%/%%}%n" -- "${src%/}/" "${dst%/}/" > "$out" || return 1
   PREVIEW_COUNT=$(( $(wc -l < "$out") ))
   sed 's/^/  /' "$out"
@@ -285,7 +391,7 @@ rr_apply() {
   rel="$(rr_rel "$dst")" || return 1
   mkdir -p -- "$PRE_DIR/$phase" || return 1
   rr_snapshot "$list" "$rel" >> "$PRE_DIR/$phase.meta"
-  rsync -a -O --checksum --from0 --files-from="$list" \
+  rr_rsync --files-from="$list" \
     --backup --backup-dir="$PRE_DIR/$phase/$rel" \
     --out-format="%i ${rel//%/%%}%n" -- "${src%/}/" "${dst%/}/" >> "$PRE_DIR/$phase.log" || return 1
 }
@@ -367,6 +473,10 @@ rr_run_phase() {
   RR_LIST="$WORK/$phase.list0"
   if ! "rr_${phase}_list" > "$RR_LIST"; then
     echo "$phase: could not list the archive's paths; nothing written" >&2
+    exit 2
+  fi
+  if ! rr_prune_symlinked_dirs "$RR_LIST" "$STAGE" "$ROOT"; then
+    echo "$phase: could not filter the path list; nothing written" >&2
     exit 2
   fi
 
@@ -453,47 +563,33 @@ rr_key_accounts() {
   return 0
 }
 
-# rr_keys_refusal <home>: sets RR_REFUSED to the first of the home, its .ssh
-# and its login-keys file that is a symlink (or not the expected type) on the
-# target, or "" when none is. The merge never follows such a path.
+# rr_keys_refusal <home> [<keys-file>]: sets RR_REFUSED to the first of the
+# account home, its .ssh and (when named) that keys file which is a symlink
+# or not the expected type on the target, or "" when none is. The merge
+# never writes through such a path.
 rr_keys_refusal() {
-  local h=$1 b="${ROOT%/}"
+  local h=$1 kf=${2:-} b="${ROOT%/}" p
+  local -a paths=("$h" "$h/.ssh")
   RR_REFUSED="" RR_REFUSED_WHY=""
-  local -a paths=("$h" "$h/.ssh" "$h/.ssh/authorized_keys")
-  local p
+  if [[ -n "$kf" ]]; then paths+=("$h/.ssh/$kf"); fi
   for p in "${paths[@]}"; do
     if [[ -L "$b/$p" ]]; then RR_REFUSED=$p; RR_REFUSED_WHY="is a symlink"; return 0; fi
   done
   if [[ -e "$b/$h/.ssh" && ! -d "$b/$h/.ssh" ]]; then
     RR_REFUSED="$h/.ssh"; RR_REFUSED_WHY="is not a directory"
-  elif [[ -e "$b/$h/.ssh/authorized_keys" && ! -f "$b/$h/.ssh/authorized_keys" ]]; then
-    RR_REFUSED="$h/.ssh/authorized_keys"; RR_REFUSED_WHY="is not a regular file"
+  elif [[ -n "$kf" && -e "$b/$h/.ssh/$kf" && ! -f "$b/$h/.ssh/$kf" ]]; then
+    RR_REFUSED="$h/.ssh/$kf"; RR_REFUSED_WHY="is not a regular file"
   fi
   return 0
 }
 
-# rr_account_list <top> <phase>: every path under <top> except login-keys
-# files (merged instead, see rr_merge_keys) and anything below an account
-# home or .ssh that is a symlink on the target (never written through).
+# rr_account_list <top>: every path under <top> except the login-keys files
+# (merged instead, see rr_merge_keys). A symlinked home or .ssh on the target
+# is pruned by the engine (rr_prune_symlinked_dirs), like any other directory.
 rr_account_list() {
-  local top=$1 phase=$2 h p s
-  local -a skip=()
-  [[ -d "$STAGE/$top" ]] || return 0
-  while IFS= read -r -d '' h; do
-    rr_keys_refusal "$h"
-    if [[ "$RR_REFUSED" == "$h" || "$RR_REFUSED" == "$h/.ssh" ]]; then skip+=("$RR_REFUSED"); fi
-  done < <(rr_key_accounts "$phase")
-
-  if [[ ${#skip[@]} -eq 0 ]]; then
-    (cd "$STAGE" && find "$top" -path '*/.ssh/authorized_keys' -prune -o -print0)
-    return 0
-  fi
-  while IFS= read -r -d '' p; do
-    for s in "${skip[@]}"; do
-      if [[ "$p" == "$s" || "$p" == "$s"/* ]]; then continue 2; fi
-    done
-    printf '%s\0' "$p"
-  done < <(cd "$STAGE" && find "$top" -path '*/.ssh/authorized_keys' -prune -o -print0)
+  [[ -d "$STAGE/$1" && ! -L "$STAGE/$1" ]] || return 0
+  (cd "$STAGE" && find "$1" \( -path '*/.ssh/authorized_keys' -o -path '*/.ssh/authorized_keys2' \) \
+    -prune -o -print0)
 }
 
 # --- login-key merge ---------------------------------------------------------
@@ -504,22 +600,41 @@ rr_account_list() {
 # the body; "lines" prints the lines to append.
 rr_new_keys() {
   awk -v mode="$3" '
-    # The type is found by its exact OpenSSH name followed by a base64 body
-    # (always "AAAA..."), not by a prefix: a quoted option such as
-    # command="exec ssh-agent" holds tokens that look like a type, and taking
-    # one would print the real body as the "comment". With no match, the
-    # summary is "?" and nothing from the line.
-    function parse(s,   n, f, i) {
-      ktype = "?"; kbody = s; kcomment = ""
+    # A line is [options] type body [comment], parsed the way sshd does: try
+    # the line as a key; if that fails, skip one options token (up to the
+    # first blank outside "..." quotes, where \" is an escaped quote) and try
+    # once more. Scanning tokens instead would let a quoted option such as
+    # command="echo ssh-ed25519 AAAA..." pass for the key, print the real body
+    # as the "comment", and make keys sharing that option dedupe each other.
+    # A type is an exact OpenSSH name and its body starts "AAAA". With no
+    # match the summary is "?" (nothing from the line) and the whole line is
+    # its own dedup key.
+    BEGIN {
+      typere = "^((ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521))(-cert-v01@openssh\\.com)?" \
+               "|sk-(ssh-ed25519|ecdsa-sha2-nistp256)(@openssh\\.com|-cert-v01@openssh\\.com))$"
+    }
+    function tryparse(s,   n, f, i) {
       n = split(s, f, /[ \t]+/)
-      for (i = 1; i < n; i++) {
-        if (f[i] ~ /^((ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521))(-cert-v01@openssh\.com)?|sk-(ssh-ed25519|ecdsa-sha2-nistp256)(@openssh\.com|-cert-v01@openssh\.com))$/ \
-            && f[i + 1] ~ /^AAAA/) {
-          ktype = f[i]; kbody = f[i + 1]
-          for (i += 2; i <= n; i++) kcomment = kcomment (kcomment == "" ? "" : " ") f[i]
-          return
-        }
+      if (n < 2 || f[1] !~ typere || f[2] !~ /^AAAA/) return 0
+      ktype = f[1]; kbody = f[2]; kcomment = ""
+      for (i = 3; i <= n; i++) kcomment = kcomment (kcomment == "" ? "" : " ") f[i]
+      return 1
+    }
+    function parse(line,   s, n, i, c, q) {
+      s = line
+      sub(/^[ \t]+/, "", s)
+      if (tryparse(s)) return
+      n = length(s); q = 0
+      for (i = 1; i <= n; i++) {
+        c = substr(s, i, 1)
+        if (!q && (c == " " || c == "\t")) break
+        if (c == "\\" && substr(s, i + 1, 1) == "\"") { i++; continue }
+        if (c == "\"") q = !q
       }
+      s = substr(s, i)
+      sub(/^[ \t]+/, "", s)
+      if (tryparse(s)) return
+      ktype = "?"; kbody = line; kcomment = ""
     }
     { sub(/\r$/, "") }
     /^[ \t]*(#|$)/ { next }
@@ -532,13 +647,13 @@ rr_new_keys() {
     }' "$1" "$2"
 }
 
-# rr_merge_keys <phase> <preview|apply>: login keys are merged, never
-# replaced: archived keys missing on the host are appended; host lines are
-# never removed or reordered. Preview lists "key + <account> <type> <comment>"
-# and adds to PREVIEW_COUNT. Apply backs the file up into $PRE_DIR and logs a
-# created file, so rr_rollback covers the merge too.
+# rr_merge_keys <phase> <preview|apply>: login keys (every file in
+# RR_KEY_FILES) are merged, never replaced: archived keys missing on the host
+# are appended; host lines are never removed or reordered. Preview lists
+# "key + <account> <type> <comment>" (plus "(<file>)" for any file but the
+# first) and adds to PREVIEW_COUNT; refusals are listed but not counted.
 rr_merge_keys() {
-  local phase=$1 mode=$2 b="${ROOT%/}" h acct src dst sshdir hostf new owner ktype kcomment
+  local phase=$1 mode=$2 b="${ROOT%/}" h acct kf tag src hostf ktype kcomment
   while IFS= read -r -d '' h; do
     acct="${h##*/}"
     rr_keys_refusal "$h"
@@ -548,43 +663,95 @@ rr_merge_keys() {
       fi
       continue
     fi
-    src="$STAGE/$h/.ssh/authorized_keys"
-    [[ -f "$src" && ! -L "$src" ]] || continue
-    sshdir="$b/$h/.ssh"
-    dst="$sshdir/authorized_keys"
-    hostf=/dev/null
-    if [[ -f "$dst" ]]; then hostf="$dst"; fi
-
-    if [[ "$mode" == preview ]]; then
+    for kf in "${RR_KEY_FILES[@]}"; do
+      src="$STAGE/$h/.ssh/$kf"
+      [[ -f "$src" && ! -L "$src" ]] || continue
+      rr_keys_refusal "$h" "$kf"
+      if [[ -n "$RR_REFUSED" ]]; then
+        if [[ "$mode" == preview ]]; then
+          echo "  refused: $RR_REFUSED $RR_REFUSED_WHY; left untouched, keys for $acct not merged"
+        fi
+        continue
+      fi
+      if [[ "$mode" == apply ]]; then
+        rr_append_keys "$phase" "$h" "$kf" || return 1
+        continue
+      fi
+      tag=""
+      if [[ "$kf" != "${RR_KEY_FILES[0]}" ]]; then tag=" ($kf)"; fi
+      hostf=/dev/null
+      if [[ -f "$b/$h/.ssh/$kf" ]]; then hostf="$b/$h/.ssh/$kf"; fi
       while IFS=$'\t' read -r ktype kcomment; do
-        echo "  key + $acct $ktype${kcomment:+ $kcomment}"
+        echo "  key + $acct $ktype${kcomment:+ $kcomment}$tag"
         PREVIEW_COUNT=$((PREVIEW_COUNT + 1))
       done < <(rr_new_keys "$hostf" "$src" summary)
-      continue
-    fi
-
-    new="$(rr_new_keys "$hostf" "$src" lines)" || return 1
-    [[ -n "$new" ]] || continue
-    owner="$(stat -c '%u:%g' -- "$b/$h")" || return 1
-    if [[ ! -d "$sshdir" ]]; then
-      mkdir -m 700 -- "$sshdir" || return 1
-      printf 'cd+++++++++ %s/\n' "$(rr_log_name "$h/.ssh")" >> "$PRE_DIR/$phase.log"
-    fi
-    if [[ -e "$dst" ]]; then
-      mkdir -p -- "$PRE_DIR/$phase/$h/.ssh" || return 1
-      cp -a -- "$dst" "$PRE_DIR/$phase/$h/.ssh/" || return 1
-      if [[ -s "$dst" && -n "$(tail -c 1 -- "$dst")" ]]; then echo >> "$dst"; fi
-    else
-      : > "$dst" || return 1
-      printf '>f+++++++++ %s\n' "$(rr_log_name "$h/.ssh/authorized_keys")" >> "$PRE_DIR/$phase.log"
-    fi
-    printf '%s\n' "$new" >> "$dst" || return 1
-    chown -- "$owner" "$sshdir" "$dst" || return 1
-    chmod 700 -- "$sshdir" || return 1
-    chmod 600 -- "$dst" || return 1
-    echo "  keys: $acct +$(printf '%s\n' "$new" | wc -l)"
+    done
   done < <(rr_key_accounts "$phase")
   return 0
+}
+
+# rr_append_keys <phase> <home> <keys-file>: append the archived keys the
+# host's file lacks. Writes never follow a symlink:
+#   - the symlink/type checks are repeated immediately before writing;
+#   - the work happens from inside .ssh, entered by its physical path and
+#     verified against the home's, so swapping .ssh for a link after the
+#     checks cannot redirect it;
+#   - the new content is built in a temp file there and renamed over the
+#     keys file; a rename replaces a symlink at the destination, it never
+#     writes through it.
+# An existing file keeps its owner and mode. Only what the merge creates (the
+# file, or .ssh) gets the account's ownership, taken from the home, at 0600
+# (.ssh 0700). The old file is backed up into $PRE_DIR and a created file is
+# logged, so rr_rollback undoes the merge too.
+rr_append_keys() {
+  local phase=$1 h=$2 kf=$3 b="${ROOT%/}" new owner home_phys tag=""
+  local src="$STAGE/$h/.ssh/$kf" sshdir="$b/$h/.ssh" hostf=/dev/null
+  rr_keys_refusal "$h" "$kf"
+  if [[ -n "$RR_REFUSED" ]]; then
+    echo "  refused: $RR_REFUSED $RR_REFUSED_WHY (changed during the run)" >&2
+    return 1
+  fi
+  if [[ -f "$sshdir/$kf" ]]; then hostf="$sshdir/$kf"; fi
+  new="$(rr_new_keys "$hostf" "$src" lines)" || return 1
+  [[ -n "$new" ]] || return 0
+  owner="$(stat -c '%u:%g' -- "$b/$h")" || return 1
+  home_phys="$(cd -P -- "$b/$h" && pwd -P)" || return 1
+  if [[ ! -e "$sshdir" ]]; then
+    mkdir -m 700 -- "$sshdir" || return 1
+    chown -h -- "$owner" "$sshdir" || return 1
+    printf 'cd+++++++++ %s/\n' "$(rr_log_name "$h/.ssh")" >> "$PRE_DIR/$phase.log"
+  fi
+  (
+    tmp=""
+    trap 'if [[ -n "$tmp" ]]; then rm -f -- "$tmp"; fi' EXIT
+    cd -P -- "$sshdir" || exit 1
+    if [[ "$(pwd -P)" != "$home_phys/.ssh" ]]; then
+      echo "  refused: $h/.ssh changed during the run" >&2
+      exit 1
+    fi
+    if [[ -L "$kf" || ( -e "$kf" && ! -f "$kf" ) ]]; then
+      echo "  refused: $h/.ssh/$kf changed during the run" >&2
+      exit 1
+    fi
+    tmp="$(mktemp ".$kf.restore.XXXXXX")" || exit 1
+    if [[ -e "$kf" ]]; then
+      mkdir -p -- "$PRE_DIR/$phase/$h/.ssh" || exit 1
+      cp -a -- "$kf" "$PRE_DIR/$phase/$h/.ssh/" || exit 1
+      cat -- "$kf" > "$tmp" || exit 1
+      if [[ -s "$tmp" && -n "$(tail -c 1 -- "$tmp")" ]]; then echo >> "$tmp"; fi
+      chown -h --reference="$kf" -- "$tmp" || exit 1
+      chmod --reference="$kf" -- "$tmp" || exit 1
+    else
+      chown -h -- "$owner" "$tmp" || exit 1
+      chmod 600 -- "$tmp" || exit 1
+      printf '>f+++++++++ %s\n' "$(rr_log_name "$h/.ssh/$kf")" >> "$PRE_DIR/$phase.log"
+    fi
+    printf '%s\n' "$new" >> "$tmp" || exit 1
+    mv -f -T -- "$tmp" "$kf" || exit 1
+    tmp=""
+  ) || return 1
+  if [[ "$kf" != "${RR_KEY_FILES[0]}" ]]; then tag=" ($kf)"; fi
+  echo "  keys: ${h##*/} +$(printf '%s\n' "$new" | wc -l)$tag"
 }
 
 # --- phases ------------------------------------------------------------------
@@ -603,12 +770,12 @@ rr_sbin_check() {
 }
 rr_phase_sbin() { rr_run_phase sbin; }
 
-rr_home_list() { rr_account_list home home; }
+rr_home_list() { rr_account_list home; }
 rr_home_preview() { rr_merge_keys home preview; }
 rr_home_apply() { rr_merge_keys home apply; }
 rr_phase_home() { rr_run_phase home; }
 
-rr_root_list() { rr_account_list root root; }
+rr_root_list() { rr_account_list root; }
 rr_root_preview() { rr_merge_keys root preview; }
 rr_root_apply() { rr_merge_keys root apply; }
 rr_phase_root() { rr_run_phase root; }

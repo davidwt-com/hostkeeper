@@ -3,14 +3,26 @@
 # Source it, then:
 #
 #   fx_archive <dir> [--id ID] [--codename C] [--no-os-release]
-#              [--os-release-symlink] [--usr-lib-os-release]
+#              [--os-release-symlink] [--usr-lib-os-release] [--lsb-release]
+#              [--debian-version] [--debian-sources] [--sources-list]
 #       builds <dir>/YYYYMMDD-HHMMSS.tar.gz shaped like a host-backup archive
-#       (members are relative paths: etc/, home/, root/, usr/local/sbin/,
-#       var/spool/cron/, the nested per-project archive under
-#       var/backups/hostkeeper/<proj>/, and pkg-selections.txt) and prints its
-#       path. --os-release-symlink stores etc/os-release the way a real Debian
-#       host does: a symlink to ../usr/lib/os-release, whose target host-backup
-#       does not archive. --usr-lib-os-release adds that target.
+#       and prints its path. Like host-backup, it archives only these paths,
+#       so parents such as usr/ and var/spool/ are NOT members: etc, root,
+#       usr/local/sbin, var/spool/cron, home, the nested per-project archive
+#       var/backups/hostkeeper/<proj>/<name>.tar.gz, and pkg-selections.txt.
+#       Release-detection shapes:
+#         --os-release-symlink  etc/os-release as a real Debian host has it: a
+#                               symlink to ../usr/lib/os-release, whose target
+#                               host-backup does not archive
+#         --usr-lib-os-release  adds that target (as a member of its own)
+#         --lsb-release         etc/lsb-release (DISTRIB_ID capitalised)
+#         --debian-version      etc/debian_version
+#         --debian-sources      etc/apt/sources.list.d/debian.sources with
+#                               "Suites: C C-updates"
+#         --sources-list        etc/apt/sources.list whose first deb line has
+#                               an options block and suite C-updates
+#       A real Debian archive is --os-release-symlink --debian-version
+#       --debian-sources.
 #
 #   fx_root <dir> [--codename C]
 #       builds a target tree (the "fresh host") to restore into.
@@ -33,6 +45,14 @@ FX_KEY_OPTS="no-pty,command=\"/usr/bin/true\" ssh-rsa AAAAB3NzaC1yc2E-OPTS-${FX_
 # An option whose quoted value holds an ssh- token: the type must still be
 # found by the exact key-type names, or the body ends up in the preview.
 FX_KEY_AGENTOPT="command=\"exec ssh-agent\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-AGENTOPT-${FX_SENTINEL} alice@agent"
+# Options whose quoted values hold a whole "type AAAA..." pair (one with an
+# escaped quote): only sshd-style quote-aware skipping of the options finds
+# the real type and body. Both must be appended; neither body may print.
+FX_KEY_FAKEOPT1="command=\"echo ssh-ed25519 AAAAfake\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-FAKEOPT1-${FX_SENTINEL} alice@fake1"
+FX_KEY_FAKEOPT2="command=\"echo \\\"q\\\" ssh-ed25519 AAAAfake\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-FAKEOPT2-${FX_SENTINEL} alice@fake2"
+# The second login-keys file sshd reads by default.
+FX_KEY_K2HOST="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-K2HOST-${FX_SENTINEL} alice@k2new"
+FX_KEY_K2ARCH="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-K2ARCH-${FX_SENTINEL} alice@k2old"
 FX_KEY_BOB="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-BOB-${FX_SENTINEL} bob@oldbox"
 FX_KEY_CAROL="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-CAROL-${FX_SENTINEL} carol@oldbox"
 FX_KEY_ROOT="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-ROOT-${FX_SENTINEL} root@oldbox"
@@ -65,7 +85,9 @@ _fx_os_release() {
 _fx_settle() { find "$1" -exec touch -h -d "$FX_MTIME" {} +; }
 
 fx_archive() {
-  local dir=$1 id=debian codename=trixie osr=file usrlib=0 src nest
+  local dir=$1 id=debian codename=trixie osr=file usrlib=0 lsb=0 debver=0 debsrc=0 srclist=0
+  local src nest m
+  local -a members=()
   shift
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -74,6 +96,10 @@ fx_archive() {
       --no-os-release) osr=none; shift ;;
       --os-release-symlink) osr=symlink; shift ;;
       --usr-lib-os-release) usrlib=1; shift ;;
+      --lsb-release) lsb=1; shift ;;
+      --debian-version) debver=1; shift ;;
+      --debian-sources) debsrc=1; shift ;;
+      --sources-list) srclist=1; shift ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -86,6 +112,21 @@ fx_archive() {
     symlink) mkdir -p "$src/etc"; ln -s ../usr/lib/os-release "$src/etc/os-release" ;;
   esac
   if [[ $usrlib -eq 1 ]]; then _fx_os_release "$src/usr/lib/os-release" "$id" "$codename"; fi
+  if [[ $lsb -eq 1 ]]; then
+    mkdir -p "$src/etc"
+    printf '# %s\nDISTRIB_ID=%s\nDISTRIB_CODENAME=%s\n' "$FX_SENTINEL" "${id^}" "$codename" > "$src/etc/lsb-release"
+  fi
+  if [[ $debver -eq 1 ]]; then _fx_file "$src/etc/debian_version" 644 '13.2'; fi
+  if [[ $debsrc -eq 1 ]]; then
+    mkdir -p "$src/etc/apt/sources.list.d"
+    printf '# %s\nTypes: deb\nURIs: http://mirror.example/debian\nSuites: %s %s-updates\nComponents: main\n' \
+      "$FX_SENTINEL" "$codename" "$codename" > "$src/etc/apt/sources.list.d/debian.sources"
+  fi
+  if [[ $srclist -eq 1 ]]; then
+    mkdir -p "$src/etc/apt"
+    printf '# %s\n# deb http://mirror.example/debian oldname main\ndeb [arch=amd64] http://mirror.example/debian %s-updates main\ndeb http://mirror.example/debian %s main\n' \
+      "$FX_SENTINEL" "$codename" "$codename" > "$src/etc/apt/sources.list"
+  fi
 
   # sbin: one of each change kind against fx_root (changed, new, new dir,
   # newline-named new file, dir with a different mode, file with the same
@@ -105,7 +146,10 @@ fx_archive() {
   _fx_file "$src/home/alice/nl"$'\n'"name" 644 'newline name'
   _fx_file "$src/home/alice/.ssh/config" 600 'Host example'
   _fx_keys "$src/home/alice/.ssh/authorized_keys" \
-    "# ${FX_SENTINEL} archived keys" "$FX_KEY_SHARED" "$FX_KEY_ARCHONLY" "$FX_KEY_OPTS" "$FX_KEY_AGENTOPT" ""
+    "# ${FX_SENTINEL} archived keys" "$FX_KEY_SHARED" "$FX_KEY_ARCHONLY" "$FX_KEY_OPTS" "$FX_KEY_AGENTOPT" \
+    "$FX_KEY_FAKEOPT1" "$FX_KEY_FAKEOPT2" ""
+  _fx_keys "$src/home/alice/.ssh/authorized_keys2" "$FX_KEY_K2ARCH"
+  _fx_file "$src/home/alice/media/photo.txt" 644 'photo'
   _fx_file "$src/home/bob/bob.txt" 644 'bob file'
   _fx_keys "$src/home/bob/.ssh/authorized_keys" "$FX_KEY_BOB"
   _fx_file "$src/home/carol/.ssh/config" 600 'Host carol'
@@ -130,7 +174,13 @@ fx_archive() {
   printf 'bash\t\t\t\t\t\tinstall\ncurl\t\t\t\t\t\tinstall\n# %s\n' "$FX_SENTINEL" > "$src/pkg-selections.txt"
 
   _fx_settle "$src"
-  (cd "$src" && tar -czf "$dir/$FX_NAME" --sort=name --owner=0 --group=0 --numeric-owner -- *)
+  # Only the paths host-backup names, so (as there) usr/, usr/local/, var/
+  # and var/spool/ are not members and get whatever mode extraction gives them.
+  for m in etc root usr/local/sbin var/spool/cron home \
+           var/backups/hostkeeper/app/20261130-020000.tar.gz pkg-selections.txt usr/lib/os-release; do
+    if [[ -e "$src/$m" || -L "$src/$m" ]]; then members+=("$m"); fi
+  done
+  (cd "$src" && tar -czf "$dir/$FX_NAME" --sort=name --owner=0 --group=0 --numeric-owner -- "${members[@]}")
   rm -rf "$src"
   echo "$dir/$FX_NAME"
 }
@@ -156,6 +206,7 @@ fx_root() {
   _fx_file "$dir/home/alice/notes.txt" 644 'notes v1'
   _fx_file "$dir/home/alice/host-only.txt" 644 'host only'
   _fx_keys "$dir/home/alice/.ssh/authorized_keys" "$FX_KEY_SHARED" "$FX_KEY_HOSTONLY"
+  _fx_keys "$dir/home/alice/.ssh/authorized_keys2" "$FX_KEY_K2HOST"
   mkdir -p "$dir/home/bob/.ssh" "$dir/home/carol"
   chmod 700 "$dir/home/bob/.ssh"
 
