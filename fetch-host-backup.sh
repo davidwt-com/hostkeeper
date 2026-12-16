@@ -105,3 +105,4 @@ done=1
 echo "ok: ${dest}/${arc}"
 echo "sha256: ${local_sum}"
 echo "staged copy removed from the host."
+echo "tip: capture a restore baseline too: ./restore-survey.sh --baseline"

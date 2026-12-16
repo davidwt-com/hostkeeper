@@ -58,6 +58,10 @@ Code, this warning is the entire control.
 | `check.sh` / `check-detailed.sh` | Read-only health snapshots |
 | `mark-mail-read.sh` | Mark the remote mailbox as read, non-interactively |
 | `fetch-host-backup.sh` | Human-run: copy a `host-backup` archive to `archive/` (gitignored) and verify it |
+| `restore-survey.sh` | Agent-safe, read-only: report the host's state against a baseline and recommend restore phases |
+| `restore-host-backup.sh` | Human-run: upload a fetched archive plus the runner and walk the restore phases in one sudo session |
+| `remote/restore-runner.sh` | Runs as root on the host: previews each phase, applies only on `yes`, keeps every overwritten file |
+| `tests/` | Offline tests (`bash tests/run-all.sh`): fake ssh/scp and a fixture archive, no host or docker needed |
 | `install-local.sh` | Local prep |
 | `verify-install.sh` | Post-install, end-to-end validation |
 | `remote/claude-maint` / `.sample` | The root wrapper (gitignored / template) |
@@ -65,6 +69,7 @@ Code, this warning is the entire control.
 | `remote/install-remote.sh` | One-time, human-run remote bootstrap |
 | `*.local.sh` / `service-status.local.sh.sample` / `service-admin.local.sh.sample` | Your own personal, host/app-specific scripts (gitignored / templates) — e.g. a read-only status/inventory report for something you run, its write-side maintenance companion, or a `check.local.sh` hook `check.sh`/`check-detailed.sh` source if present |
 | `netbird-*.local.sh.sample` | Worked, app-specific versions of the three templates above, for a self-hosted NetBird stack (status report, maintenance companion, summary-line hook) |
+| `tests/integration/` | Opt-in container test: runs the restore runner as real root in throwaway Debian containers (`bash tests/integration/run.sh`; needs docker, skips without it; `DOCKER="sg docker -c docker"` if your session predates docker-group membership). Not run by `tests/run-all.sh` |
 | `CLAUDE.md` | Ground rules for any Claude Code session in this repo |
 | `.claude/settings.json` | Baseline permission allow/deny list |
 
@@ -97,6 +102,92 @@ Code, this warning is the entire control.
   remove the staged copy on the host. Run it yourself: it asks for your
   sudo password, and the archive holds root-only secrets, so keep it out
   of git and off shared drives.
+
+## Restoring a host
+
+For a host that was rebuilt, moved, or lost its disk. It restores from a
+`host-backup` archive that `./fetch-host-backup.sh` already copied to
+`archive/`. Everything that writes to the host is human-run, under your own
+`sudo` password; the agent only surveys and advises.
+
+**Manual prerequisites** (not a phase, because they change authentication):
+
+1. Create your sudo user on the new host with the **old username and old
+   UID** (the survey baseline records both) and install your SSH key.
+2. Point the `HostName` of your `SSH_ALIAS` entry in `~/.ssh/config` at the
+   new address, and remove its stale `known_hosts` entry.
+3. Install `rsync` on the host (`apt-get install rsync`); the runner needs
+   it to preview and apply changes.
+
+**Flow**
+
+1. **Baseline** (while the host is still healthy, before a planned move):
+   `./restore-survey.sh --baseline` saves the facts to
+   `archive/<date>/survey-baseline.txt`.
+2. **Survey** on the new host: `./restore-survey.sh`. It compares against
+   the newest baseline (or `--against FILE`) and gives a verdict:
+   `SAME-DISK`, `FRESH`, `PARTIAL`, `CROSS-RELEASE`, `OTHER-DISTRIBUTION`,
+   `UNREACHABLE` or `UNKNOWN`, then a `next:` block with the commands to run.
+3. **Restore**, yourself, from a real terminal (the script refuses without
+   one): `./restore-host-backup.sh archive/<date>/<archive> [phase ...]`.
+   It uploads the archive and the runner, verifies both checksums, and
+   starts one `sudo` session. Phases always run in this order: `apt
+   accounts sbin etc home root cron projects services`; name some to run
+   only those. Each phase shows a preview of paths and change flags (never
+   file contents or key bodies) and applies only if you answer exactly
+   `yes`. Overwritten files are kept under `pre-restore/` in the backup
+   root. A phase with nothing to change reports `already done`; one that
+   had to refuse part of the archive reports `incomplete` with the reason.
+   A phase that refuses before writing (its staged files fail their check,
+   or it lacks what it needs) stops the run with exit 1; phases before it
+   keep their changes. A phase that fails after writing is rolled back and
+   the run stops (exit 2): file phases (`sbin etc home root cron`) end as
+   they were, while `apt` (installed packages), `accounts` (undone step by
+   step), `projects` (docker, if it started it) and `services` (started
+   units) say what stays.
+
+   **SSH safety.** `services` restarts sshd only if the restored
+   configuration passes `sshd -t`, listens on this host's addresses, and
+   would still let *you* in: it asks `sshd -T -C` about a login as your
+   user from the address your session comes from (so `Match` blocks
+   count), and needs key login on, your user and groups admitted by
+   `AllowUsers`/`AllowGroups`/`DenyUsers`/`DenyGroups`, and a key in the
+   keys file it resolves for you. Anything it cannot evaluate leaves ssh
+   alone and the phase `incomplete`. A reboot or an ssh restart would load
+   what `etc` writes before `services` checks it, so `etc` runs the same
+   ssh check on the configuration it wrote, and puts `/etc/ssh` back (the
+   phase `incomplete`) when it fails (if your keys file is one `home` or
+   `root` restores, run those, then `etc` again); when it passes, do not
+   reboot or restart ssh until `services` has run. The etc phase likewise
+   leaves the archive's ufw config out when its rules would not admit
+   every ssh port, and restores ufw's `before*.rules`/`after*.rules` and
+   `before.init`/`after.init` only when they match the host's own
+   (anything else is listed for review by hand). Files the new host has
+   in `sshd_config.d/`, `sudoers.d/`, `ufw/`, `fail2ban/` or `cron.d/`
+   that the archive lacks stay in force and are listed as "on this host
+   only" (never deleted); in the first two they leave the phase
+   `incomplete`. After `services` restarts ssh or ufw it waits: open a
+   **new** login from another terminal with its own connection, `ssh -o
+   ControlMaster=no -o ControlPath=none <your SSH_ALIAS>` (not
+   `./connect.sh` or `./check.sh`, which reuse the restore session's
+   connection and prove nothing), then type `ok`. Anything else, or a
+   dropped session, puts `/etc/ssh` back as it was before the restore and
+   restarts sshd on it; if ufw was restarted too, the runner prints how to
+   turn it off from the provider's console.
+4. **Bring the containers up**: after `services`, the agent proposes
+   `compose-up <project> confirm`, which you approve per run.
+5. **Post-move checklist**: DNS, anything bound to the old IP, then
+   `./check.sh` and your per-app status script.
+
+**Releases.** Restoring the same distribution and release is the normal
+mode. A different release of the same distribution is supported in
+cross-release mode: package-owned config is not copied but listed under
+"review by hand", and third-party apt sources get the host's codename. A
+different distribution is refused before anything is written.
+
+**Acceptance run on a healthy host:** offer every phase and answer `no` to
+each. The previews should be empty or close to it; anything else is a bug
+in the path mapping.
 
 ## Updating the wrapper
 

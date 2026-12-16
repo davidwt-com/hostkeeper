@@ -119,6 +119,22 @@ the remote host.
    a retrieved archive's contents. `host-backup-ls` is the read-only
    listing, in the same shape as `compose-backup-ls`.
 
+   Restoring a host from a `host-backup` archive is a guided, human-run
+   flow. The agent may run `./restore-survey.sh`, including `--baseline`
+   (read-only; it prints facts and a verdict). The agent never runs
+   `restore-host-backup.sh` or `remote/restore-runner.sh`: they write
+   `/etc`, accounts and `/root` as root under the operator's own `sudo`
+   password, and need a real terminal. Instead the agent hands the
+   operator the phase commands the survey's `next:` block gives, a few at
+   a time, and re-runs the survey or a status check between them. After
+   the `services` phase it proposes `compose-up <project> confirm` under
+   the usual confirmation rule. From the runner it asks the operator for,
+   or reads, only path lists and check lines: the previews are path lists
+   only, and the agent never asks the operator to paste file contents from
+   them. The agent also never runs `tests/integration/run.sh` against
+   anything but local throwaway containers; that test never touches the
+   host.
+
    `compose-restart` only restarts existing containers. A container's
    environment and mounts are fixed when it is created, so changes to
    `docker-compose.yml` or an `env_file` need `compose-up`, not
