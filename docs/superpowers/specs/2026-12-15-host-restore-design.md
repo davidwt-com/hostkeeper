@@ -271,8 +271,9 @@ Phases, in this order:
    - After writing: `sshd -t` and `visudo -c` pass, or the phase rolls back.
    - After writing, when anything under `ssh/` changed: the `services`
      phase's ssh gate runs on the configuration as written (every
-     `ListenAddress` is one of this host's, and the operator could still
-     log in from `--client-addr`). A reboot or a package upgrade could
+     `ListenAddress` is one of this host's, the operator could still log
+     in from `--client-addr`, and an active ufw, by the rules on disk
+     after this phase, admits every port sshd would use). A reboot or a package upgrade could
      restart sshd on it before `services` runs. If the gate refuses, or
      `--client-addr` is missing, this run's `ssh/` paths are put back as
      they were before the phase and listed as refused, and the phase is

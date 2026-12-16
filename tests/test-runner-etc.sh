@@ -235,10 +235,12 @@ t_nogrep 'rolled back' "$OUT" "no docker: nothing rolled back"
 # Written to disk, they would be loaded by a reboot or a ufw reload before the
 # services phase checks them: the etc phase evaluates the same gate first.
 
-# sshd listens on 2222 here; the archive's rules admit only 22.
+# sshd listens on 2222 here; the archive's rules admit only 22. ufw is not
+# installed on this host yet (the fixture has no etc/ufw), so nothing drops
+# sshd and the restored ssh config passes the etc-time firewall check.
 new_env ufw-deny
 ARC="$(fx_archive "$E/a" --etc)"
-STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 rr "yes\n" "$ARC" etc
+STUB_SYSTEMCTL_NOUNIT=ufw STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 rr "yes\n" "$ARC" etc
 t_eq "$RC" "0" "ufw gate fails: exit 0 (the rest applied)"
 t_grep 'warn: ufw rules do not allow ssh port 2222' "$OUT" "ufw gate fails: the gate's warning"
 t_grep '^  refused: etc/ufw/user\.rules \(' "$OUT" "ufw gate fails: user.rules listed as refused"
@@ -417,6 +419,30 @@ ssh_overlay "AllowUsers bob"
 STUB_SSHD_FROM_FILES=1 rr "yes\n" "$ARC" etc
 ssh_refused "ssh gate, AllowUsers without her"
 t_grep 'allowusers does not admit alice' "$OUT" "ssh gate, AllowUsers without her: says why"
+
+# The firewall half of the services gate too: the archive moves sshd to 2222,
+# its ufw rules (22 only) are refused, and this host's active ufw admits 22
+# only. sshd restarted on the written config would sit behind a firewall
+# that drops it, so etc/ssh goes back.
+new_env ssh-fw
+mkdir -p "$R/etc/ufw"
+printf '*filter\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT\nCOMMIT\n' > "$R/etc/ufw/user.rules"
+sed 's/ufw-user-/ufw6-user-/' "$R/etc/ufw/user.rules" > "$R/etc/ufw/user6.rules"
+ufw0="$(tree_state "$R/etc/ufw")"
+ssh0="$(tree_state "$R/etc/ssh")"
+ssh_overlay "Port 2222"
+STUB_SSHD_PORT_WHEN="Port 2222 2222" rr "yes\n" "$ARC" etc
+ssh_refused "ssh gate, active ufw drops the restored port"
+t_grep '^  refused: etc/ufw/user\.rules \(' "$OUT" "ssh gate, active ufw drops the restored port: the archive's ufw refused first"
+t_eq "$(tree_state "$R/etc/ufw")" "$ufw0" "ssh gate, active ufw drops the restored port: this host's ufw stays"
+t_grep '^etc: incomplete: .*ssh config not restored: ufw is active and its rules on disk do not admit port 2222' "$OUT" \
+  "ssh gate, active ufw drops the restored port: incomplete, with the firewall reason"
+# The same with ufw not active: nothing drops 2222, so the config stays.
+new_env ssh-fw-off
+ssh_overlay "Port 2222"
+STUB_SYSTEMCTL_INACTIVE=ufw STUB_SSHD_PORT_WHEN="Port 2222 2222" rr "yes\n" "$ARC" etc
+t_grep 'Port 2222' "$R/etc/ssh/sshd_config" "ssh gate, ufw not active: the restored sshd_config stays"
+t_nogrep 'refused: etc/ssh' "$OUT" "ssh gate, ufw not active: nothing of ssh refused"
 
 # No --client-addr: the access check cannot run, so it fails closed.
 new_env ssh-noaddr

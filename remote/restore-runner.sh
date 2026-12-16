@@ -2422,18 +2422,32 @@ rr_etc_precheck() {
 # now on disk (sshd -T reads them, a drop-in only this host has included):
 # every ListenAddress is one of this host's, and the operator could still log
 # in from the client address (rr_ssh_access; without --client-addr that
-# cannot be checked, which counts as a refusal). If it refuses, this run's
+# cannot be checked, which counts as a refusal); then, as services also
+# requires, rr_ssh_fw_ok: an active ufw must admit every port sshd would use
+# (those it listens on now and those the written config names), by the ufw
+# rules on disk, which are what this phase wrote or, where it refused the
+# archive's, this host's own. If either refuses, this run's
 # etc/ssh paths are put back as they were before the phase (rr_rollback etc
 # etc/ssh: this run's records only), listed as refused, and the phase ends
 # incomplete; the rest of etc stays. A failing `sshd -t` is left to
 # rr_etc_check, which rolls the whole phase back, as before. Status 1 only
 # when the put-back itself fails: the engine then rolls everything back.
 rr_etc_apply() {
-  local why p
+  local why p pw
   RR_ETC_SSH_REFUSED=()
   grep -q -E '^\S+ etc/ssh(/|$)' "$PRE_DIR/etc.log" 2> /dev/null || return 0
   sshd -t > /dev/null 2>&1 || return 0
-  if why="$(rr_ssh_gate)"; then return 0; fi
+  if ! why="$(rr_ssh_gate)"; then
+    :
+  elif rr_ssh_fw_ok; then
+    return 0
+  elif [[ "$RR_UFW_FAIL" == ports ]]; then
+    why="ufw is active and the ports sshd would use could not be determined (ss -Hltnp, sshd -T)"
+  else
+    pw=port
+    if [[ "$RR_UFW_BAD" == *" "* ]]; then pw=ports; fi
+    why="ufw is active and its rules on disk do not admit $pw $RR_UFW_BAD, which sshd would listen on"
+  fi
   mapfile -t RR_ETC_SSH_REFUSED < <(sed -n -E 's#^\S+ (etc/ssh(/.*)?)$#\1#p' "$PRE_DIR/etc.log" | LC_ALL=C sort -u)
   echo "etc: the restored ssh configuration fails the ssh gate the services phase applies: $why."
   echo "     A reboot or an ssh restart would start sshd on it, so this run's /etc/ssh files are"
