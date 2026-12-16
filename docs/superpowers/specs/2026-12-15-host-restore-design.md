@@ -415,6 +415,12 @@ workstation.
   verdicts from canned baseline and current outputs, including
   unreachable.
 
+- **Container integration (opt-in, added 2026-12-15):** when docker is
+  reachable, `tests/integration/run.sh` runs the real runner as real root
+  in throwaway `debian:trixie` and `debian:bookworm` containers. It never
+  mounts the host docker socket, and never uses `--privileged`. Real
+  `sshd -t`, real sudoers checks, real account creation, real ownership
+  and modes, and a real `apt` install; docker inside stays stubbed.
 - **On the live host (operator-run, acceptance):** run the restore with
   every phase offered and answer no to each. On a healthy host every
   preview should be empty or near-empty; anything else is a bug in the

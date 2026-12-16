@@ -524,6 +524,80 @@ workstation.
 - [ ] **Step 5: Commit.** Message: "Add the projects and services restore
   phases".
 
+### Task 6b: Container integration test (real root, opt-in)
+
+Added 2026-12-15 at the operator's request, once Docker Desktop's WSL
+integration was enabled. It proves, as real root on a real Debian
+userland, what the `fakeroot` and stub tests cannot.
+
+**Files:**
+- Create: `tests/integration/run.sh`, the opt-in entry point. It is not
+  picked up by `run-all.sh`.
+- Create: `tests/integration/in-container.sh`, which runs inside the
+  container.
+- Create: `tests/integration/Dockerfile`, based on `debian:${RELEASE}`,
+  with `rsync`, `openssh-server`, `sudo`, `perl` and `ca-certificates`
+  installed.
+- Modify: `README.md` only if Task 8 has not run yet. Otherwise leave
+  it for Task 8.
+
+**Interfaces:**
+- **Run with** `bash tests/integration/run.sh`.
+  - If `docker info` fails, it prints `skipped: docker not reachable` and
+    exits 0.
+  - `DOCKER` overrides the command, for example
+    `DOCKER="sg docker -c docker"`. That's needed when the session
+    predates docker-group membership.
+- **Consumes** `tests/fixture.sh` (`fx_archive`) and `tests/lib.sh`.
+  Fixture options may be extended additively.
+- **Container rules:**
+  - Containers are `--rm`, never `--privileged`, and **never** have the
+    host docker socket mounted.
+  - The repo is mounted read-only.
+  - Docker *inside* the container stays stubbed (`tests/stubs.sh` docker
+    stub only). Every other command is real.
+
+- [ ] **Step 1: Write the tests** (`in-container.sh`, using `tests/lib.sh`
+  asserts). The container is `debian:trixie` and the archive is a trixie
+  fixture.
+  - **`accounts`:**
+    - The archived account is created with the archived UID and shell.
+    - Its `/etc/shadow` hash field equals the archived hash.
+    - No `ps` snapshot taken during apply shows the hash.
+  - **Ownership by name:** a `/home/<acct>` file whose archived UID
+    differs from the container UID for that name ends up owned by the
+    container's UID for that name.
+  - **Ancestor modes:** after `sbin cron`, `/usr`, `/usr/local`, `/var`
+    and `/var/spool` keep their pre-run modes.
+  - **`etc`, valid config:** the real `sshd -t` passes, and the restored
+    `sshd_config.d` drop-in and host keys are present with the archived
+    modes.
+  - **`etc`, broken sudoers drop-in in the archive:** the real sudoers
+    check refuses the staged file, nothing is written, and the exit code
+    is 2.
+  - **`etc`, archived sshd drop-in that fails real `sshd -t`:**
+    `etc` exits 2 and `/etc` is identical to before the run (find
+    listing plus checksums).
+  - **`apt`:** the archived selection `tree install` installs for real.
+    If `apt-get update` fails because there is no network, print
+    `skipped: no network` for this case only.
+- [ ] **Step 2: Add the cross-release case.** Use the same trixie archive
+  in a `debian:bookworm` container.
+  - The banner names both releases.
+  - The container's `debian.sources` or `sources.list` is unchanged.
+  - A package-owned `/etc` file is listed under `review by hand:`,
+    not copied.
+- [ ] **Step 3: Run `DOCKER="sg docker -c docker" bash
+  tests/integration/run.sh`.** Expected: FAIL first wherever the runner
+  has a real-system gap. A case that passes immediately is fine, because
+  this task tests existing code; record which cases passed on first run.
+  Any real bug found is fixed in `remote/restore-runner.sh` under TDD,
+  with the container case as the failing test.
+- [ ] **Step 4: Run it again, and also run `bash tests/run-all.sh`.**
+  Expected: both pass.
+- [ ] **Step 5: Commit.** Message: "Add an opt-in container integration
+  test that runs the restore phases as real root".
+
 ### Task 7: `restore-host-backup.sh` (local, human-run)
 
 **Files:**
