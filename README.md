@@ -160,9 +160,12 @@ For a host that was rebuilt, moved, or lost its disk. It restores from a
    restart ssh until `services` has run. The etc phase likewise leaves the
    archive's ufw config out when its rules would not admit every ssh port,
    and restores ufw's `before*.rules`/`after*.rules` only when they match
-   the host's own (anything else is listed for review by hand).
-   After `services` restarts ssh or ufw it waits: open a **new** login
-   from another terminal with its own connection, `ssh -o
+   the host's own (anything else is listed for review by hand). Files the
+   new host has in `sshd_config.d/`, `sudoers.d/`, `ufw/`, `fail2ban/` or
+   `cron.d/` that the archive lacks stay in force and are listed as "on
+   this host only" (never deleted); in the first two they leave the phase
+   `incomplete`. After `services` restarts ssh or ufw it waits: open a
+   **new** login from another terminal with its own connection, `ssh -o
    ControlMaster=no -o ControlPath=none <your SSH_ALIAS>` (not
    `./connect.sh` or `./check.sh`, which reuse the restore session's
    connection and prove nothing), then type `ok`.

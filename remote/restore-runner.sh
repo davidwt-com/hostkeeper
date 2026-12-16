@@ -2079,6 +2079,11 @@ RR_ETC_REVIEW=()     # package-owned paths that differ: not copied, listed
 RR_ETC_UFW_REFUSED=()  # ufw paths not restored: their rules would not admit ssh
 RR_ETC_UFW_MSG=()    # the ufw gate's warning lines, for the preview
 RR_ETC_UFW_AROUND=() # ufw before/after rules not restored: they differ from the host's
+RR_ETC_HOSTONLY=()   # files in RR_ETC_HOSTONLY_DIRS the host has and the archive lacks
+# Allowlisted directories (relative to etc/) whose host-only files are listed;
+# in the first two, a host-only file also leaves the phase incomplete.
+RR_ETC_HOSTONLY_DIRS=(ssh/sshd_config.d sudoers.d ufw fail2ban cron.d)
+RR_ETC_HOSTONLY_STRICT=(ssh/sshd_config.d sudoers.d)
 RR_ETC_UNITS=()      # units this run's after step enabled (for rr_etc_rolledback;
                      # services recomputes its own list, as it may run later)
 RR_ETC_RELOADED=0    # the after step ran daemon-reload
@@ -2236,6 +2241,7 @@ rr_etc_list() {
     keep=("${rest[@]}")
     RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ufw config not restored (its rules would not admit ssh)"
   fi
+  rr_etc_hostonly
 
   for p in "${keep[@]}"; do
     seen[$p]=1
@@ -2249,6 +2255,45 @@ rr_etc_list() {
   done
   [[ ${#seen[@]} -gt 0 ]] || return 0
   printf '%s\0' "${!seen[@]}" | LC_ALL=C sort -z
+}
+
+# rr_etc_hostonly: fill RR_ETC_HOSTONLY with the files (anything but a
+# directory) under each RR_ETC_HOSTONLY_DIRS directory of the host that the
+# archive does not hold. rsync never deletes, so these stay in force next to
+# what is restored, and nothing else would show them: sshd keeps the first
+# value it reads and sshd_config Includes sshd_config.d/*.conf first, so a
+# cloud image's drop-in there (PasswordAuthentication yes) overrides the
+# restored sshd_config; a sudoers.d file can grant the image's default user
+# NOPASSWD. So they are listed (paths only, by rr_etc_preview and
+# rr_etc_after) and never deleted, which stays a decision by hand; while any
+# is in RR_ETC_HOSTONLY_STRICT, the phase is incomplete, naming them. Listed
+# whether or not the archive holds the directory at all. A directory that is
+# a symlink on the host is not looked into.
+rr_etc_hostonly() {
+  local d p b="${ROOT%/}"
+  local -a strict=()
+  RR_ETC_HOSTONLY=()
+  for d in "${RR_ETC_HOSTONLY_DIRS[@]}"; do
+    [[ -d "$b/etc/$d" && ! -L "$b/etc/$d" ]] || continue
+    while IFS= read -r -d '' p; do
+      p="etc/$d/$p"
+      if [[ -e "$STAGE/$p" || -L "$STAGE/$p" ]]; then continue; fi
+      RR_ETC_HOSTONLY+=("$p")
+      if [[ " ${RR_ETC_HOSTONLY_STRICT[*]} " == *" $d "* ]]; then strict+=("$(rr_log_name "$p")"); fi
+    done < <(find "$b/etc/$d" -mindepth 1 ! -type d -printf '%P\0' | LC_ALL=C sort -z)
+  done
+  if [[ ${#strict[@]} -gt 0 ]]; then
+    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }on this host only and still in force: ${strict[*]}"
+  fi
+  return 0
+}
+
+# rr_etc_hostonly_show: RR_ETC_HOSTONLY under its heading, paths only.
+rr_etc_hostonly_show() {
+  local p
+  [[ ${#RR_ETC_HOSTONLY[@]} -gt 0 ]] || return 0
+  echo "  on this host only, not in the archive (review by hand):"
+  for p in "${RR_ETC_HOSTONLY[@]}"; do echo "    $(rr_log_name "$p")"; done
 }
 
 # rr_etc_staged_ports <rel>...: the ports the staged sshd configuration among
@@ -2297,9 +2342,11 @@ rr_etc_ufw_ok() {
   return $rc
 }
 
-# rr_etc_preview: after the itemized changes, two path lists that are not
-# changes (not counted): package-owned files left for review by hand, and
-# every other staged /etc path that differs from the host and is not
+# rr_etc_preview: after the itemized changes, path lists that are not
+# changes (not counted): ufw paths refused (by the gate, or before/after
+# rules that differ from the host's), package-owned files left for review by
+# hand, files only this host has in the directories rr_etc_hostonly looks
+# at, and every other staged /etc path that differs from the host and is not
 # restored. Paths only; rsync escapes odd names, and so does rr_log_name.
 rr_etc_preview() {
   local p excl all rest
@@ -2325,6 +2372,7 @@ rr_etc_preview() {
     echo "  review by hand: package-owned on this host and different in the archive; not copied"
     for p in "${RR_ETC_REVIEW[@]}"; do echo "    $(rr_log_name "$p")"; done
   fi
+  rr_etc_hostonly_show
   [[ -d "$STAGE/etc" && ! -L "$STAGE/etc" ]] || return 0
   excl="$(mktemp "$WORK/etc.excl.XXXXXX")" || return 1
   all="$(mktemp "$WORK/etc.all.XXXXXX")" || return 1
@@ -2541,6 +2589,8 @@ rr_etc_after() {
     fi
     rr_known_hosts_cmd
   fi
+  # Again after the apply: these stay in force, unlike what was refused.
+  rr_etc_hostonly_show
   return 0
 }
 

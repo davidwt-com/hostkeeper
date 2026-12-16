@@ -157,12 +157,15 @@ t_grep 'ARCHIVE HOST PRIVATE KEY' "$R/etc/ssh/ssh_host_ed25519_key" "restored: s
 t_eq "$(fr_stat %a "$R/etc/ssh/ssh_host_ed25519_key")" "600" "restored: ssh host key mode 600"
 t_file "$R/etc/ufw/user.rules" "restored: ufw/user.rules (its rules admit the ssh port)"
 t_file "$R/etc/ufw/user6.rules" "restored: ufw/user6.rules"
-t_nogrep 'incomplete' "$OUT" "etc: ufw rules that admit ssh are not refused"
+t_nogrep 'ufw config not restored' "$OUT" "etc: ufw rules that admit ssh are not refused"
 t_file "$R/etc/fail2ban/jail.local" "restored: fail2ban/jail.local"
 t_grep 'archive release' "$R/etc/fail2ban/jail.conf" "normal mode: package-owned jail.conf restored too"
 t_file "$R/etc/sudoers.d/90-test" "restored: sudoers.d/90-test"
 t_eq "$(fr_stat %a "$R/etc/sudoers.d/90-test")" "440" "restored: sudoers.d/90-test mode 440"
 t_file "$R/etc/sudoers.d/README" "host-only sudoers.d file survives"
+t_grep '^    etc/sudoers\.d/README$' <(section 'on this host only, not in the archive (review by hand):' "$OUT") \
+  "host-only sudoers.d file listed as on this host only"
+t_grep '^etc: incomplete: .*etc/sudoers\.d/README' "$OUT" "host-only sudoers.d file: incomplete, naming it"
 t_grep 'FRESH HOST PRIVATE KEY' "${PRE}etc/etc/ssh/ssh_host_ed25519_key" "overwritten host key kept in PRE_DIR/etc/"
 
 t_grep '^sshd -t -f .*/etc/ssh/sshd_config$' "$CALLS" "pre-write: sshd -t -f on the staged sshd_config"
@@ -198,7 +201,9 @@ t_nogrep '^ssh-keygen' "$CALLS" "ssh: ssh-keygen never run"
 ARC="$(fx_archive "$E/a2" --etc)"
 STUB_OWNED="$E/owned.txt" rr "yes\n" "$ARC" etc
 t_eq "$RC" "0" "etc again: exit 0"
-t_grep 'etc: already done' "$OUT" "etc again: already done"
+# The host-only sudoers.d/README keeps the phase incomplete (listed above).
+t_grep '^etc: incomplete: on this host only and still in force: etc/sudoers\.d/README \(refused above\); nothing else to change$' \
+  "$OUT" "etc again: nothing else to change (incomplete only for the host-only file)"
 t_nogrep 'apply this phase' "$OUT" "etc again: no prompt"
 
 # --- daemon.json unchanged: no docker restart -------------------------------------
@@ -217,7 +222,8 @@ new_env nodocker
 ARC="$(fx_archive "$E/a" --etc)"
 STUB_SYSTEMCTL_INACTIVE=docker rr "yes\n" "$ARC" etc
 t_eq "$RC" "0" "no docker: exit 0"
-t_grep 'etc: done' "$OUT" "no docker: phase done"
+t_grep '^etc: (done|incomplete: on this host only and still in force: etc/sudoers\.d/README \(refused above\); the rest applied)' \
+  "$OUT" "no docker: phase applied (incomplete only for the host-only file)"
 t_nogrep '^systemctl restart docker$' "$CALLS" "no docker: docker not restarted"
 t_grep 'docker is not running' "$OUT" "no docker: says daemon.json waits for docker to start"
 t_file "$R/etc/docker/daemon.json" "no docker: daemon.json stays applied"
@@ -262,7 +268,7 @@ t_file "$R/etc/ufw/user.rules" "ufw unchanged: first run restores the rules (the
 ARC="$B/host/$FX_NAME"
 STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 rr "yes\n" "$ARC" etc
 t_nogrep 'warn: ufw' "$OUT" "ufw unchanged: the gate is not run"
-t_nogrep 'incomplete' "$OUT" "ufw unchanged: not incomplete"
+t_nogrep 'ufw config not restored' "$OUT" "ufw unchanged: not incomplete for ufw"
 
 # The ports cannot be determined: refused (fails closed).
 new_env ufw-noports
@@ -322,6 +328,44 @@ ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
 rr "yes\n" "$ARC" etc
 t_nofile "$R/etc/ufw/after6.rules" "ufw after6.rules the host lacks: not written"
 t_grep '^  refused: etc/ufw/after6\.rules \(' "$OUT" "ufw after6.rules the host lacks: listed as refused"
+
+# --- files only the host has, in the allowlisted directories ------------------------
+#
+# rsync never deletes, so a file the fresh host has and the archive lacks stays
+# in force unseen: in sshd_config.d/ a cloud image's drop-in overrides the
+# restored sshd_config, in sudoers.d/ its default user's rule survives. Each
+# is listed (paths only, never deleted); in those two the phase is incomplete.
+
+HOSTONLY_H='on this host only, not in the archive (review by hand):'
+new_env hostonly
+_fx_file "$R/etc/ssh/sshd_config.d/50-x.conf" 644 'PasswordAuthentication yes'
+_fx_file "$R/etc/sudoers.d/90-x" 440 'clouduser ALL=(ALL) NOPASSWD: ALL'
+h0="$(cd "$R" && sha256sum etc/ssh/sshd_config.d/50-x.conf etc/sudoers.d/90-x)"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "" "$ARC" etc
+listed="$(section "$HOSTONLY_H" "$OUT")"
+t_grep '^    etc/ssh/sshd_config\.d/50-x\.conf$' <(printf '%s\n' "$listed") "host-only, preview: the sshd drop-in listed"
+t_grep '^    etc/sudoers\.d/90-x$' <(printf '%s\n' "$listed") "host-only, preview: the sudoers.d file listed"
+rr "yes\n" "$B/host/$FX_NAME" etc
+t_eq "$RC" "0" "host-only: exit 0"
+t_eq "$(grep -c -x -F "  $HOSTONLY_H" "$OUT")" "2" "host-only: listed in the preview and again after the apply"
+t_grep '^etc: incomplete: .*etc/ssh/sshd_config\.d/50-x\.conf' "$OUT" "host-only: incomplete, naming the sshd drop-in"
+t_grep '^etc: incomplete: .*etc/sudoers\.d/90-x' "$OUT" "host-only: incomplete, naming the sudoers.d file"
+t_eq "$(cd "$R" && sha256sum etc/ssh/sshd_config.d/50-x.conf etc/sudoers.d/90-x)" "$h0" "host-only: both untouched"
+t_grep 'archive' "$R/etc/ssh/sshd_config" "host-only: the rest restored"
+t_nogrep "$FX_SENTINEL" "$OUT" "host-only: no file contents"
+t_eq "$(section 'differs, not restored:' "$OUT" | grep -c -E '50-x|90-x')" "0" "host-only: not under differs, not restored"
+
+# In fail2ban/ (and ufw/, cron.d/): listed, but not a reason to be incomplete.
+new_env hostonly-f2b
+rm -f "$R/etc/sudoers.d/README"
+_fx_file "$R/etc/fail2ban/jail.d/host.local" 644 '[sshd] bantime = 1h'
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+t_grep '^    etc/fail2ban/jail\.d/host\.local$' <(section "$HOSTONLY_H" "$OUT") "host-only fail2ban: listed"
+t_file "$R/etc/fail2ban/jail.d/host.local" "host-only fail2ban: untouched"
+t_nogrep 'incomplete' "$OUT" "host-only fail2ban: not incomplete for it"
+t_grep '^etc: done' "$OUT" "host-only fail2ban: done"
 
 # --- ssh: the configuration as written must pass the services phase's gate --------
 #

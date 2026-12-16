@@ -284,6 +284,14 @@ Phases, in this order:
      not written; it is listed for review by hand and the phase is
      `incomplete`. The ufw gate then reads the host's own copies with the
      archive's user rules.
+   - Files only the host has: for `ssh/sshd_config.d/`, `sudoers.d/`,
+     `ufw/`, `fail2ban/` and `cron.d/`, the paths that exist on the host
+     but not in the archive are listed under "on this host only, not in
+     the archive (review by hand)", in the preview and after the apply,
+     paths only. They stay in force and are never deleted. While any exist
+     under `ssh/sshd_config.d/` or `sudoers.d/` (a cloud image's drop-in
+     can undo the old host's hardening), the phase is `incomplete`, naming
+     them.
    - Restored unpackaged systemd units: `systemctl daemon-reload`, and the
      ones that had a `*.wants/` link in the archive are enabled.
    - If `docker/daemon.json` changed, docker is restarted here, so the
