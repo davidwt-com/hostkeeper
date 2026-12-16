@@ -141,6 +141,11 @@ CASE="leading zero" run 's/^machine_id_mtime: 1700000000/machine_id_mtime: 17000
     's/^wrapper_present: yes/wrapper_present: no/' 's/^pkg_count: 500/pkg_count: 0290/'
 t_grep '^verdict: FRESH$' "$T_TMP/out.txt" "pkg_count 0290: read as 290 (FRESH)"
 t_nogrep 'value too great' "$T_TMP/out.txt" "pkg_count 0290: no octal error"
+# A count too long to compute with (ten times it would wrap past 2^63) is
+# not a number here: PARTIAL, not a FRESH from a wrapped product.
+CASE="huge count" run 's/^machine_id_mtime: 1700000000/machine_id_mtime: 1700001000/' \
+    's/^wrapper_present: yes/wrapper_present: no/' 's/^pkg_count: 500/pkg_count: 999999999999999999/'
+t_grep '^verdict: PARTIAL$' "$T_TMP/out.txt" "pkg_count of 18 digits: PARTIAL"
 
 # --- live mode, against a stub host: no terminal escapes get through -----------
 #

@@ -32,11 +32,11 @@ fact() { sed -n "s/^$2: //p" "$1" 2>/dev/null | head -n1; }
 # evaluates its operands as expressions: an array subscript there runs a
 # command substitution, an empty value is a syntax error, and 08 is a bad
 # octal number. So only what this prints may ever reach arithmetic; at most
-# 18 digits, so it cannot overflow.
+# 15 digits, so even ten times it (the FRESH test) cannot overflow.
 num() {
   local v
   v="$(fact "$1" "$2")"
-  [[ "$v" =~ ^[0-9]{1,18}$ ]] || return 0
+  [[ "$v" =~ ^[0-9]{1,15}$ ]] || return 0
   printf '%s' "$((10#$v))"
 }
 
