@@ -2089,6 +2089,7 @@ RR_ETC_UNITS=()      # units this run's after step enabled (for rr_etc_rolledbac
 RR_ETC_RELOADED=0    # the after step ran daemon-reload
 RR_ETC_DOCKER=0      # the after step restarted docker
 RR_ETC_SSH_REFUSED=()  # etc/ssh paths this run wrote, then put back (rr_etc_apply)
+RR_ETC_SSH_WHY=""    # why rr_etc_apply put them back
 
 # rr_etc_candidates: NUL list of every staged path the allowlist covers.
 # Directory entries must be real directories in the archive (a symlink there
@@ -2439,7 +2440,7 @@ rr_etc_precheck() {
 # when the put-back itself fails: the engine then rolls everything back.
 rr_etc_apply() {
   local why p pw
-  RR_ETC_SSH_REFUSED=()
+  RR_ETC_SSH_REFUSED=() RR_ETC_SSH_WHY=""
   grep -q -E '^\S+ etc/ssh(/|$)' "$PRE_DIR/etc.log" 2> /dev/null || return 0
   sshd -t > /dev/null 2>&1 || return 0
   if ! why="$(rr_ssh_gate)"; then
@@ -2464,6 +2465,7 @@ rr_etc_apply() {
   for p in "${RR_ETC_SSH_REFUSED[@]}"; do
     echo "  refused: $p (put back; review by hand)"
   done
+  RR_ETC_SSH_WHY=$why
   RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ssh config not restored: $why"
   return 0
 }
@@ -2592,6 +2594,13 @@ rr_etc_after() {
     echo "etc: /etc/ssh is as it was before this phase (the restored configuration failed the"
     echo "     ssh gate, above). Review those files by hand: once what the gate names is settled"
     echo "     (this host's addresses, your access), run etc again."
+    # The keys file the restored configuration names may be one the home or
+    # root phase restores (they run after etc).
+    if [[ "$RR_ETC_SSH_WHY" == *"AuthorizedKeysFile"* ]]; then
+      echo "etc: your keys file may be one the home or root phase restores (they run after etc):"
+      echo "     run the home and root phases first, then run etc again. Until etc restores"
+      echo "     /etc/ssh, the services phase keeps sshd on this host's own configuration."
+    fi
   elif grep -q -E '^\S+ etc/ssh/' "$log" 2> /dev/null; then
     echo "etc: files under /etc/ssh changed (sshd -t passed). sshd is not restarted here:"
     echo "     the services phase restarts sshd, then waits until you have logged in anew."

@@ -485,6 +485,17 @@ STUB_SYSTEMCTL_INACTIVE=ufw STUB_SSHD_PORT_WHEN="Port 2222 2222" rr "yes\n" "$AR
 t_grep 'Port 2222' "$R/etc/ssh/sshd_config" "ssh gate, ufw not active: the restored sshd_config stays"
 t_nogrep 'refused: etc/ssh' "$OUT" "ssh gate, ufw not active: nothing of ssh refused"
 
+# Her keys file is not there yet (a path the home or root phase restores):
+# refused, and told to run those phases, then etc again.
+new_env ssh-keys-later
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SSHD_AKF=".ssh/keys_from_the_archive" rr "yes\n" "$ARC" etc
+ssh_refused "ssh gate, keys file not there yet"
+t_grep 'no AuthorizedKeysFile it names for alice holds a key here' "$OUT" "ssh gate, keys file not there yet: says why"
+t_grep 'run the home and root phases first, then run etc again' "$OUT" \
+  "ssh gate, keys file not there yet: says to run home/root, then etc again"
+
 # No --client-addr: the access check cannot run, so it fails closed.
 new_env ssh-noaddr
 ssh0="$(tree_state "$R/etc/ssh")"
@@ -494,6 +505,7 @@ rr "yes\n" "$ARC" etc
 RR_ARGS=(--client-addr "$CLIENT")
 ssh_refused "ssh gate, no client address"
 t_grep 'no client address' "$OUT" "ssh gate, no client address: says why"
+t_nogrep 'run the home and root phases' "$OUT" "ssh gate, no client address: no home/root advice (another reason)"
 
 # --- dpkg cannot answer: refuse before any write ------------------------------------
 

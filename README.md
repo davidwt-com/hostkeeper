@@ -156,23 +156,24 @@ For a host that was rebuilt, moved, or lost its disk. It restores from a
    alone and the phase `incomplete`. A reboot or an ssh restart would load
    what `etc` writes before `services` checks it, so `etc` runs the same
    ssh check on the configuration it wrote, and puts `/etc/ssh` back (the
-   phase `incomplete`) when it fails; when it passes, do not reboot or
-   restart ssh until `services` has run. The etc phase likewise leaves the
-   archive's ufw config out when its rules would not admit every ssh port,
-   and restores ufw's `before*.rules`/`after*.rules` and
+   phase `incomplete`) when it fails (if your keys file is one `home` or
+   `root` restores, run those, then `etc` again); when it passes, do not
+   reboot or restart ssh until `services` has run. The etc phase likewise
+   leaves the archive's ufw config out when its rules would not admit
+   every ssh port, and restores ufw's `before*.rules`/`after*.rules` and
    `before.init`/`after.init` only when they match the host's own
-   (anything else is listed for review by hand). Files the
-   new host has in `sshd_config.d/`, `sudoers.d/`, `ufw/`, `fail2ban/` or
-   `cron.d/` that the archive lacks stay in force and are listed as "on
-   this host only" (never deleted); in the first two they leave the phase
+   (anything else is listed for review by hand). Files the new host has
+   in `sshd_config.d/`, `sudoers.d/`, `ufw/`, `fail2ban/` or `cron.d/`
+   that the archive lacks stay in force and are listed as "on this host
+   only" (never deleted); in the first two they leave the phase
    `incomplete`. After `services` restarts ssh or ufw it waits: open a
    **new** login from another terminal with its own connection, `ssh -o
    ControlMaster=no -o ControlPath=none <your SSH_ALIAS>` (not
    `./connect.sh` or `./check.sh`, which reuse the restore session's
-   connection and prove nothing), then type `ok`.
-   Anything else, or a dropped session, puts `/etc/ssh` back as it was
-   before the restore and restarts sshd on it; if ufw was restarted too,
-   the runner prints how to turn it off from the provider's console.
+   connection and prove nothing), then type `ok`. Anything else, or a
+   dropped session, puts `/etc/ssh` back as it was before the restore and
+   restarts sshd on it; if ufw was restarted too, the runner prints how to
+   turn it off from the provider's console.
 4. **Bring the containers up**: after `services`, the agent proposes
    `compose-up <project> confirm`, which you approve per run.
 5. **Post-move checklist**: DNS, anything bound to the old IP, then
