@@ -649,6 +649,33 @@ rr_conffile_match() {
     END { exit !found }'
 }
 
+# rr_ucf_registered <host-abs-path>: 0 when ucf's registry on the target
+# (var/lib/ucf/registry, "<package> <path>" per line) lists the path, 1 when
+# it does not or there is no registry, 2 when a registry is there but cannot
+# be read (callers refuse, as for a dpkg failure). ucf-managed files, such as
+# openssh-server's sshd_config, are package configuration that dpkg-query
+# does not know about. The file is read directly, not through ucfq.
+rr_ucf_registered() {
+  local reg="${ROOT%/}/var/lib/ucf/registry" rc=0
+  [[ -e "$reg" || -L "$reg" ]] || return 1
+  [[ -f "$reg" && -r "$reg" ]] || return 2
+  RR_P="$1" awk '
+    { l = $0; sub(/^[^ \t]+[ \t]+/, "", l); sub(/[ \t]+$/, "", l); if (l == ENVIRON["RR_P"]) found = 1 }
+    END { exit !found }' "$reg" || rc=$?
+  if (( rc > 1 )); then return 2; fi
+  return $rc
+}
+
+# rr_is_pkg_config <host-abs-path>: cross-mode ownership, for the etc and apt
+# phases' review routing: 0 when dpkg owns the path (rr_is_pkg_owned) or ucf
+# has it registered, 1 when neither, 2 when either could not answer.
+rr_is_pkg_config() {
+  local rc=0
+  rr_is_pkg_owned "$1" || rc=$?
+  if (( rc != 1 )); then return $rc; fi
+  rr_ucf_registered "$1"
+}
+
 # --- lists -------------------------------------------------------------------
 
 # rr_find_list <top>: every path under <top> in the staging tree.
@@ -1219,9 +1246,9 @@ rr_apt_list() {
         etc/apt/apt.conf.d/*|etc/apt/preferences.d/*)
           if ! rr_etc_same "$p"; then
             own=0
-            rr_is_pkg_owned "/$p" || own=$?
+            rr_is_pkg_config "/$p" || own=$?
             if (( own == 2 )); then
-              echo "apt: dpkg could not say whether /$(rr_log_name "$p") is package-owned; refusing the phase (nothing written)" >&2
+              echo "apt: dpkg or ucf could not say whether /$(rr_log_name "$p") is package-owned; refusing the phase (nothing written)" >&2
               return 1
             fi
             if (( own == 0 )); then RR_APT_REVIEW+=("$p"); continue; fi
@@ -1295,6 +1322,85 @@ rr_apt_preview() {
     echo "  packages to install (${#RR_APT_TODO[@]}; kernel, bootloader, cloud and network packages left out):"
     printf '    %s\n' "${RR_APT_TODO[@]}"
     PREVIEW_COUNT=$((PREVIEW_COUNT + ${#RR_APT_TODO[@]}))
+    rr_apt_simulate || return 1
+  fi
+  return 0
+}
+
+# rr_apt_simulate: what else the apply's dselect-upgrade would change, listed
+# by name and counted: every installed package it would upgrade, and every
+# package it would pull in as a dependency. Found with read-only simulations
+# (apt-get -s writes nothing, dpkg state included), since the apply's own
+# selections cannot be set before the operator says yes:
+#   - apt-get -s dselect-upgrade --no-remove: the host's own selections,
+#     which is what the apply upgrades;
+#   - apt-get -s install --no-remove <packages to install>: those packages
+#     and their dependencies.
+# Both use apt's current package lists. The apply runs apt-get update first,
+# which can add to this, and a package whose source this phase restores is
+# not known to apt yet: it is listed as not simulated (by apt-cache policy:
+# no candidate). A failed simulation (including one where apt would have to
+# remove a package) sets RR_APT_SIM_FAILED, and rr_apt_precheck then
+# refuses the phase before anything is written.
+RR_APT_SIM_FAILED=0
+rr_apt_simulate() {
+  local out="$WORK/apt-sim.out" known="$WORK/apt-sim.known" p n k ok=1
+  local -a kn=() unk=() up=() dep=()
+  local -A todo=()
+  RR_APT_SIM_FAILED=0
+  for p in "${RR_APT_TODO[@]}"; do todo[$p]=1 todo[${p%%:*}]=1; done
+  # Names apt prints as "<name>:" with a "Candidate:" line under them.
+  if ! apt-cache policy "${RR_APT_TODO[@]}" < /dev/null 2> /dev/null | awk '
+       /^[^ \t].*:$/ { n = substr($0, 1, length($0) - 1); next }
+       n != "" && $1 == "Candidate:" { if ($2 != "(none)") print n; n = "" }' > "$known"; then
+    ok=0
+  fi
+  for p in "${RR_APT_TODO[@]}"; do
+    if grep -qxF -e "$p" -e "${p%%:*}" "$known"; then kn+=("$p"); else unk+=("$p"); fi
+  done
+  : > "$out"
+  if (( ok == 1 )); then
+    apt-get -s dselect-upgrade --no-remove < /dev/null >> "$out" 2>&1 || ok=0
+  fi
+  if (( ok == 1 && ${#kn[@]} > 0 )); then
+    apt-get -s install --no-remove "${kn[@]}" < /dev/null >> "$out" 2>&1 || ok=0
+  fi
+  if grep -q '^E:' "$out"; then ok=0; fi
+  if (( ok == 0 )); then
+    RR_APT_SIM_FAILED=1
+    echo "  warn: apt-get -s FAILED: the packages the apply would also change cannot be listed;"
+    echo "        answering yes refuses the phase (nothing written). apt said:"
+    grep '^E:' "$out" | sed -E 's#://[^/[:space:]@]*@#://***@#g; s/^/    /'
+    return 0
+  fi
+  # "Inst <name> [<old>] (<new> ...)" is an upgrade; without [<old>], new.
+  while read -r n k; do
+    if [[ "$k" == u ]]; then up+=("$n")
+    elif [[ -z "${todo[$n]:-}" && -z "${todo[${n%%:*}]:-}" ]]; then dep+=("$n")
+    fi
+  done < <(awk '$1 == "Inst" { print $2, ($3 ~ /^\[/ ? "u" : "n") }' "$out" | LC_ALL=C sort -u)
+  if [[ ${#up[@]} -gt 0 ]]; then
+    echo "  also upgraded by the apply (${#up[@]}; apt-get -s on apt's current lists, before its apt-get update):"
+    printf '    upgrade %s\n' "${up[@]}"
+  fi
+  if [[ ${#dep[@]} -gt 0 ]]; then
+    echo "  also installed as dependencies (${#dep[@]}):"
+    printf '    depends + %s\n' "${dep[@]}"
+  fi
+  if [[ ${#unk[@]} -gt 0 ]]; then
+    echo "  not simulated (${#unk[@]}; apt does not know them yet: their source may come with this phase):"
+    printf '    %s\n' "${unk[@]}"
+  fi
+  PREVIEW_COUNT=$((PREVIEW_COUNT + ${#up[@]} + ${#dep[@]}))
+  return 0
+}
+
+# rr_apt_precheck: refuse, before anything is written, when the preview's
+# simulation failed (see rr_apt_simulate).
+rr_apt_precheck() {
+  if (( RR_APT_SIM_FAILED == 1 )); then
+    echo "apt: the simulation (apt-get -s) failed above; refusing the phase" >&2
+    return 1
   fi
   return 0
 }
@@ -1903,7 +2009,9 @@ rr_etc_same() {
 #     risk), so it is dropped and listed for review.
 #   - Cross mode: any other allowlisted non-directory is dropped when it
 #     differs (content, mode or owner; see rr_etc_same) and a package owns it
-#     here. Ownership is asked only for paths that differ: copying an
+#     here: dpkg lists it, or ucf has it registered (rr_is_pkg_config; ucf
+#     holds sshd_config, which dpkg does not list). Ownership is asked only
+#     for paths that differ: copying an
 #     identical file changes nothing, and asking dpkg about every file of
 #     fail2ban/ would take minutes. Directories are never
 #     asked about (dpkg owns /etc/fail2ban itself; that must not drop it).
@@ -1936,10 +2044,10 @@ rr_etc_list() {
         rr_is_pkg_owned "/$p"; own=$?
       fi
     elif [[ "$MODE" == cross ]] && ! rr_etc_same "$p"; then
-      rr_is_pkg_owned "/$p"; own=$?
+      rr_is_pkg_config "/$p"; own=$?
     fi
     if (( own == 2 )); then
-      echo "etc: dpkg could not say whether /$(rr_log_name "$p") is package-owned; refusing the phase (nothing written)" >&2
+      echo "etc: dpkg or ucf could not say whether /$(rr_log_name "$p") is package-owned; refusing the phase (nothing written)" >&2
       return 1
     fi
     if (( own == 0 )); then
@@ -3051,6 +3159,27 @@ rr_ufw_allows() {
     END { exit !(!inserted_block && decided == "allow") }' "$f"
 }
 
+# rr_ufw_limited <rules file> <chain prefix> <port>: 0 when the file holds
+# ufw's limit rule for the port (a jump to <prefix>-user-limit-accept). Only
+# chooses the wording of rr_ufw_gate's warning; it admits nothing.
+rr_ufw_limited() {
+  local f="${ROOT%/}/etc/ufw/$1"
+  [[ -f "$f" && ! -L "$f" ]] || return 1
+  awk -v chain="$2-user-input" -v lacc="$2-user-limit-accept" -v port="$3" '
+    ($1 == "-A" || $1 == "--append") && $2 == chain {
+      tgt = ""; hit = 0
+      for (i = 3; i <= NF; i++) {
+        if ($i == "-j" || $i == "--jump") tgt = $(i + 1)
+        if ($i == "--dport" || $i == "--dports") {
+          n = split($(i + 1), a, ",")
+          for (k = 1; k <= n; k++) if (a[k] == port) hit = 1
+        }
+      }
+      if (hit && tgt == lacc) found = 1
+    }
+    END { exit !found }' "$f"
+}
+
 # rr_ufw_gate: 0 when the host's restored ufw rules admit every ssh port
 # (rr_ssh_ports) by rr_ufw_allows, in user.rules and, unless IPV6=no, in
 # user6.rules. Otherwise prints the warning lines and returns 1; ports that
@@ -3076,7 +3205,18 @@ rr_ufw_gate() {
   fi
   RR_UFW_FAIL=rules
   if [[ ${#bad[@]} -gt 0 ]]; then echo "  warn: ufw rules do not allow ssh port ${bad[*]}"; fi
-  if [[ ${#bad6[@]} -gt 0 ]]; then echo "  warn: ufw IPv6 rules do not allow ssh port ${bad6[*]}"; fi
+  if [[ ${#bad6[@]} -gt 0 ]]; then
+    echo "  warn: ufw IPv6 rules do not allow ssh port ${bad6[*]}"
+    # ufw writes no IPv6 rule for `ufw limit` ("Skipping unsupported IPv6
+    # 'limit' rule"), so a port that is only limited is closed over IPv6.
+    for p in "${bad6[@]}"; do
+      [[ " ${bad[*]} " != *" $p "* ]] && rr_ufw_limited user.rules ufw "$p" || continue
+      echo "        port $p is only rate-limited (ufw limit), and ufw writes no IPv6 rule for a limit,"
+      echo "        so over IPv6 the port stays closed. Either allow it for IPv6 too (for example:"
+      echo "        ufw allow from ::/0 to any port $p proto tcp), or set IPV6=no in /etc/default/ufw"
+      echo "        if this host does not use IPv6."
+    done
+  fi
   echo "        ufw not restarted. Allow each port in /etc/ufw/user.rules (and"
   echo "        user6.rules, with IPV6=yes): tcp, from anywhere, a plain rule, and no"
   echo "        drop, reject or other target for it before that, nor a drop or reject"

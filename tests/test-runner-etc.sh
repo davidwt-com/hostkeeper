@@ -301,6 +301,44 @@ t_eq "$(section 'differs, not restored:' "$OUT" | grep -c -x '    etc/fail2ban/j
   "cross: a review path is not listed twice"
 t_grep '^sshd -t$' "$CALLS" "cross: post-write checks still run"
 
+# --- cross-release mode: ucf-managed files count as package-owned ------------------
+#
+# openssh-server installs sshd_config through ucf, not as a dpkg conffile, so
+# dpkg-query does not know it; ucf's registry (var/lib/ucf/registry under the
+# target, "<package> <path>" per line) does. Found by the container test.
+
+new_env cross-ucf --codename forky
+: > "$E/owned.txt"
+mkdir -p "$R/var/lib/ucf"
+printf 'openssh-server \t /etc/ssh/sshd_config\nother-pkg \t /etc/other.conf\n' > "$R/var/lib/ucf/registry"
+ARC="$(fx_archive "$E/a" --etc --codename trixie)"
+STUB_OWNED="$E/owned.txt" rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "cross, ucf: exit 0"
+t_grep 'fresh' "$R/etc/ssh/sshd_config" "cross, ucf: the ucf-managed sshd_config is not overwritten"
+t_grep '^    etc/ssh/sshd_config$' <(section 'review by hand:' "$OUT") "cross, ucf: sshd_config is listed under review by hand"
+t_file "$R/etc/ssh/sshd_config.d/x.conf" "cross, ucf: the drop-in beside it (not registered) is restored"
+t_nogrep '^sshd -t -f ' "$CALLS" "cross, ucf: no staged sshd_config to check, as it is not restored"
+
+# A registry that is there but cannot be read: refused, as when dpkg fails.
+new_env cross-ucf-bad --codename forky
+: > "$E/owned.txt"
+mkdir -p "$R/var/lib/ucf/registry"
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --etc --codename trixie)"
+STUB_OWNED="$E/owned.txt" rr "yes\n" "$ARC" etc
+t_eq "$RC" "2" "cross, unreadable ucf registry: exit 2"
+t_grep 'dpkg or ucf could not say whether /etc/.* is package-owned' "$OUT" "cross, unreadable ucf registry: says why"
+t_eq "$(tree_state "$R")" "$before" "cross, unreadable ucf registry: nothing written"
+
+# Normal mode never consults ucf: same release, sshd_config restored.
+new_env normal-ucf
+mkdir -p "$R/var/lib/ucf"
+printf 'openssh-server \t /etc/ssh/sshd_config\n' > "$R/var/lib/ucf/registry"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "normal, ucf: exit 0"
+t_grep 'archive' "$R/etc/ssh/sshd_config" "normal, ucf: sshd_config restored (same release)"
+
 # --- no content leaks ------------------------------------------------------------
 
 t_nogrep "$FX_SENTINEL" "$ALL" "no run printed file contents"

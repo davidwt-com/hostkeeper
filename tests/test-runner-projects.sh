@@ -441,6 +441,35 @@ for case in "v6-none|yes|-A ufw6-user-input -p tcp --dport 80 -j ACCEPT" \
   t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, $label: ufw left alone"
   t_grep 'services: incomplete' "$OUT" "services, $label: incomplete"
 done
+# Real ufw writes no IPv6 rule for `ufw limit` ("Skipping unsupported IPv6
+# 'limit' rule"; seen in the container test): user.rules has the limit rule,
+# user6.rules nothing for the port. Still refused, but the warning says why
+# and names the two ways out.
+new_env svc-v6-limit
+raw_rules "-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --set" \
+  "-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --update --seconds 30 --hitcount 6 -j ufw-user-limit" \
+  "-A ufw-user-input -p tcp --dport 22 -j ufw-user-limit-accept"
+{ echo "*filter"; echo "-A ufw6-user-input -p tcp --dport 80 -j ACCEPT"; echo "COMMIT"; } > "$R/etc/ufw/user6.rules"
+mkdir -p "$R/etc/default"
+printf 'IPV6=yes\n' > "$R/etc/default/ufw"
+ARC="$(fx_archive "$E/a")"
+STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+t_grep 'warn: ufw IPv6 rules do not allow ssh port 22$' "$OUT" "services, v6 limit only: IPv6 warning"
+t_grep 'port 22 is only rate-limited \(ufw limit\), and ufw writes no IPv6 rule for a limit' "$OUT" \
+  "services, v6 limit only: says the limit rule has no IPv6 counterpart"
+t_grep 'ufw allow from ::/0 to any port 22 proto tcp' "$OUT" "services, v6 limit only: names an IPv6 allow rule"
+t_grep 'IPV6=no in /etc/default/ufw' "$OUT" "services, v6 limit only: names IPV6=no"
+t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, v6 limit only: ufw left alone"
+t_grep 'services: incomplete' "$OUT" "services, v6 limit only: incomplete"
+# Without a limit rule the IPv6 warning stays as it was.
+new_env svc-v6-plain
+rules 22
+{ echo "*filter"; echo "COMMIT"; } > "$R/etc/ufw/user6.rules"
+ARC="$(fx_archive "$E/a")"
+STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+t_grep 'warn: ufw IPv6 rules do not allow ssh port 22$' "$OUT" "services, v6 plain: IPv6 warning"
+t_nogrep 'rate-limited' "$OUT" "services, v6 plain: no limit explanation"
+
 new_env svc-v6-off
 rules 22
 rm -f "$R/etc/ufw/user6.rules"

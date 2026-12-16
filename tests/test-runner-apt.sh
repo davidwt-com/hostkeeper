@@ -72,8 +72,10 @@ section() {
   awk -v h="$1" 'index($0, h) { on = 1; next } on && /^    / { print; next } on { exit }' "$2"
 }
 
-# calls_seq: the apt/dpkg calls of the last run, one per line.
-calls_seq() { grep -E '^(apt-get|apt-cache|dpkg) ' "$CALLS"; }
+# calls_seq: the apt/dpkg calls of the last run that can change something,
+# one per line (the preview's read-only simulation calls, apt-get -s and
+# apt-cache policy, are left out; tests of their own check them).
+calls_seq() { grep -E '^(apt-get|apt-cache|dpkg) ' "$CALLS" | grep -v -E '^(apt-get -s |apt-cache policy )'; }
 
 # installed <name>...: a STUB_INSTALLED file for this env.
 installed() { if [[ $# -gt 0 ]]; then printf '%s\n' "$@" > "$E/installed.txt"; else : > "$E/installed.txt"; fi; }
@@ -232,16 +234,79 @@ STUB_INSTALLED="$E/installed.txt" rr "yes\n" "$ARC" apt
 t_eq "$(cat "$SETSEL")" "docker-ce install" "hold: only the absent package is fed; the held one is not"
 
 # --- dselect-upgrade would remove a host package: abort, roll back ----------------
+#
+# Only once apt-get update has brought new lists: the preview's simulation,
+# on the old ones, saw nothing to remove (see "simulation" below otherwise).
 
 new_env remove
 before="$(tree_state "$R")"
 ARC="$(fx_archive "$E/a" --apt)"
-STUB_APT_NEEDS_REMOVE=host-mta rr "yes\n" "$ARC" apt
+STUB_APT_NEEDS_REMOVE_AFTER_UPDATE=host-mta rr "yes\n" "$ARC" apt
 t_eq "$RC" "2" "removal needed: exit 2"
 t_nogrep 'Removing host-mta' "$OUT" "removal needed: nothing removed"
 t_grep 'never removes a package' "$OUT" "removal needed: says why"
 t_grep 'rolled back' "$OUT" "removal needed: rolled back"
 t_eq "$(tree_state "$R")" "$before" "removal needed: target identical to before"
+
+# --- the preview lists what the apply would also upgrade or pull in -------------------
+#
+# dselect-upgrade also upgrades installed packages and installs dependencies
+# (seen in the container test: 1 package to install, 18 upgraded). The
+# preview lists them, by name, from read-only simulations.
+
+printf '%s\n' 'Inst libc6 [2.41-1] (2.41-2 Debian:13 [amd64])' 'Inst login [1:4.17-1] (1:4.17-2 Debian:13 [amd64])' \
+  'Conf libc6 (2.41-2 Debian:13 [amd64])' > "$T_TMP/sim-upgrade.txt"
+printf '%s\n' 'Inst libfoo1 (1.0-1 Debian:13 [amd64])' 'Inst docker-ce (5:27.0-1 Docker [amd64])' \
+  'Inst libc6 [2.41-1] (2.41-2 Debian:13 [amd64])' > "$T_TMP/sim-install.txt"
+
+new_env sim
+installed curl bash
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_INSTALLED="$E/installed.txt" rr "no\n" "$ARC" apt
+base="$(grep -o -E '^apt: [0-9]+ change' "$OUT" | grep -o -E '[0-9]+')"
+ARC="$B/host/$FX_NAME"   # where the runner moved it
+STUB_INSTALLED="$E/installed.txt" STUB_APT_SIM_UPGRADE="$T_TMP/sim-upgrade.txt" \
+  STUB_APT_SIM_INSTALL="$T_TMP/sim-install.txt" rr "no\n" "$ARC" apt
+t_eq "$RC" "0" "simulation: exit 0"
+t_eq "$(section 'also upgraded by the apply (2;' "$OUT")" "    upgrade libc6
+    upgrade login" "simulation: the upgrades are listed by name, once each"
+t_eq "$(section 'also installed as dependencies (1)' "$OUT")" "    depends + libfoo1" \
+  "simulation: a new dependency is listed; the package to install itself is not"
+t_eq "$(grep -o -E '^apt: [0-9]+ change' "$OUT" | grep -o -E '[0-9]+')" "$((base + 3))" \
+  "simulation: the upgrades and dependencies are counted as changes"
+t_grep '^apt-get -s dselect-upgrade --no-remove$' "$CALLS" "simulation: dselect-upgrade simulated, never removing"
+t_grep '^apt-get -s install --no-remove docker-ce$' "$CALLS" "simulation: the packages to install simulated"
+t_nogrep '^apt-get (update|-y)|^dpkg --(merge|set)' "$CALLS" "simulation, answered no: nothing but the read-only calls"
+t_nogrep 'Debian:13|2\.41' "$OUT" "simulation: names only, no versions or origins"
+
+# A package apt does not know yet (its source comes with this phase) is not
+# simulated, and says so.
+STUB_INSTALLED="$E/installed.txt" STUB_APT_UNKNOWN=docker-ce rr "no\n" "$ARC" apt
+t_eq "$(section 'not simulated (1;' "$OUT")" "    docker-ce" "simulation: an unknown package is listed as not simulated"
+t_nogrep '^apt-get -s install' "$CALLS" "simulation: an unknown package is not passed to apt-get -s install"
+
+# The simulation fails: listed in the preview, refused on yes, nothing written.
+new_env simfail
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_APT_SIM_RC=100 rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "simulation fails: exit 2"
+t_grep 'warn: apt-get -s FAILED' "$OUT" "simulation fails: the preview says so"
+t_grep '^    E: stub simulation failure$' "$OUT" "simulation fails: apt's error line shown"
+t_grep 'nothing written' "$OUT" "simulation fails: nothing written"
+t_nogrep '^apt-get (update|-y)|^dpkg --(merge|set)' "$CALLS" "simulation fails: no apt-get update, no install"
+t_eq "$(tree_state "$R")" "$before" "simulation fails: target identical to before"
+
+# dselect-upgrade would remove a host package already on the current lists:
+# the simulation catches it before anything is written.
+new_env simremove
+before="$(tree_state "$R")"
+ARC="$(fx_archive "$E/a" --apt)"
+STUB_APT_NEEDS_REMOVE=host-mta rr "yes\n" "$ARC" apt
+t_eq "$RC" "2" "simulated removal: exit 2"
+t_grep 'Packages need to be removed but remove is disabled' "$OUT" "simulated removal: apt's reason shown"
+t_nogrep 'Removing host-mta' "$OUT" "simulated removal: nothing removed"
+t_eq "$(tree_state "$R")" "$before" "simulated removal: target identical to before"
 
 # --- answered no: nothing runs ---------------------------------------------------------
 
@@ -252,7 +317,7 @@ rr "no\n" "$ARC" apt
 t_eq "$RC" "0" "no: exit 0"
 t_grep 'apt: skipped' "$OUT" "no: skipped"
 t_eq "$(tree_state "$R")" "$before" "no: target unchanged"
-t_nogrep '^(apt-get|apt-cache|dpkg --(merge|set))' "$CALLS" "no: no apt-get, dumpavail or selection calls"
+t_nogrep '^(apt-get (update|-y)|apt-cache dumpavail|dpkg --(merge|set))' "$CALLS" "no: no apt-get, dumpavail or selection calls"
 
 # --- normal mode, apt-get update fails: the whole phase rolls back ---------------------
 
@@ -263,7 +328,7 @@ STUB_APT_FAIL_URL="$FX_APT_DOCKER_URL" rr "yes\n" "$ARC" apt
 t_eq "$RC" "2" "normal, update fails: exit 2"
 t_grep 'apt-get update FAILED' "$OUT" "normal, update fails: says so"
 t_eq "$(tree_state "$R")" "$before" "normal, update fails: target identical to before"
-t_nogrep 'dselect-upgrade|set-selections' "$CALLS" "normal, update fails: nothing installed"
+t_nogrep '^apt-get -y .*dselect-upgrade|set-selections' "$CALLS" "normal, update fails: nothing installed"
 
 # --- a failed check rolls back, and apt's lists are refreshed for the old sources ------
 

@@ -49,6 +49,18 @@
 #                         remove it to proceed. With --no-remove it aborts as
 #                         real apt does (E: line, exit 100); without, it
 #                         prints "Removing <name> ..." and succeeds
+#   STUB_APT_NEEDS_REMOVE_AFTER_UPDATE  the same, but only once `apt-get
+#                         update` has run in this run (calls.log): new lists
+#                         that bring a conflict the preview's simulation, run
+#                         on the old lists, could not see
+#   STUB_APT_SIM_UPGRADE  file whose lines `apt-get -s dselect-upgrade` prints
+#                         (apt's "Inst <name> [<old>] (<new> ...)" lines)
+#   STUB_APT_SIM_INSTALL  file whose lines `apt-get -s install ...` prints
+#   STUB_APT_SIM_RC       when set, `apt-get -s ...` prints an E: line and
+#                         exits with this code
+#   STUB_APT_UNKNOWN      whitespace-separated packages `apt-cache policy`
+#                         does not know (no output for them); it reports every
+#                         other one with a candidate
 #   STUB_INSTALLED        file of package names (or "name state" lines) that
 #                         `dpkg --get-selections` reports
 #   STUB_DOCKER_INUSE     whitespace-separated volume names that
@@ -221,17 +233,35 @@ case "$name" in
       echo "E: The repository '${STUB_APT_FAIL_URL} stub Release' does not have a Release file." >&2
       exit 100
     fi
-    if [[ " $* " == *" dselect-upgrade "* && -n "${STUB_APT_NEEDS_REMOVE:-}" ]]; then
+    need="${STUB_APT_NEEDS_REMOVE:-}"
+    if [[ -z "$need" && -n "${STUB_APT_NEEDS_REMOVE_AFTER_UPDATE:-}" ]] \
+       && grep -qx 'apt-get update' "$STUB_STATE/calls.log"; then
+      need=$STUB_APT_NEEDS_REMOVE_AFTER_UPDATE
+    fi
+    if [[ " $* " == *" dselect-upgrade "* && -n "$need" ]]; then
       if [[ " $* " == *" --no-remove "* ]]; then
         echo "E: Packages need to be removed but remove is disabled." >&2
         exit 100
       fi
-      echo "Removing ${STUB_APT_NEEDS_REMOVE} ..."
+      echo "Removing ${need} ..."
+    fi
+    if [[ " $* " == *" -s "* ]]; then
+      if [[ -n "${STUB_APT_SIM_RC:-}" ]]; then echo "E: stub simulation failure" >&2; exit "$STUB_APT_SIM_RC"; fi
+      if [[ " $* " == *" dselect-upgrade "* && -n "${STUB_APT_SIM_UPGRADE:-}" ]]; then cat "$STUB_APT_SIM_UPGRADE"; fi
+      if [[ " $* " == *" install "* && -n "${STUB_APT_SIM_INSTALL:-}" ]]; then cat "$STUB_APT_SIM_INSTALL"; fi
     fi
     exit 0
     ;;
   apt-cache)
     if [[ "${1:-}" == "dumpavail" ]]; then printf 'Package: stub-package\nVersion: 1.0\n\n'; fi
+    if [[ "${1:-}" == "policy" ]]; then
+      shift
+      for a in "$@"; do
+        [[ "$a" == -* ]] && continue
+        for u in ${STUB_APT_UNKNOWN:-}; do [[ "$u" == "$a" ]] && continue 2; done
+        printf '%s:\n  Installed: (none)\n  Candidate: 1.0-1\n  Version table:\n' "$a"
+      done
+    fi
     exit 0
     ;;
   chpasswd)
