@@ -50,8 +50,10 @@
 #                         active (exit 3), e.g. a host without docker; every
 #                         other unit is active
 #   STUB_SYSTEMCTL_KILL   "SIG ARGS": every `systemctl ARGS` (exactly) first
-#                         sends SIG to its parent, the runner (e.g. "INT
-#                         restart ssh": a Ctrl-C while that runs)
+#                         sends SIG to its parent, the runner, and to itself,
+#                         as a Ctrl-C or hangup reaches the whole foreground
+#                         process group (e.g. "INT restart ssh"). Unless it
+#                         inherited the signal as ignored, the stub dies of it
 #   STUB_SYSTEMCTL_FAIL   `systemctl <args>` exits 1 when <args> equals this
 #                         string exactly (e.g. "restart docker")
 #   STUB_SYSTEMCTL_LINKS  when set, `systemctl enable <unit>` creates the
@@ -435,7 +437,7 @@ case "$name" in
     ;;
   systemctl)
     if [[ -n "${STUB_SYSTEMCTL_KILL:-}" && "$*" == "${STUB_SYSTEMCTL_KILL#* }" ]]; then
-      kill -s "${STUB_SYSTEMCTL_KILL%% *}" "$PPID"
+      kill -s "${STUB_SYSTEMCTL_KILL%% *}" "$PPID" "$$"
     fi
     if [[ -n "${STUB_SYSTEMCTL_FAIL:-}" && "$*" == "$STUB_SYSTEMCTL_FAIL" ]]; then exit 1; fi
     if [[ "${1:-}" == "is-active" ]]; then

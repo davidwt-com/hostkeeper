@@ -3199,19 +3199,29 @@ rr_svc_words() {
   esac
 }
 
-# rr_svc_do <unit> <action>: run it.
+# rr_svc_do <unit> <action>: run it. ssh and ufw, once in RR_SVC_DID (the
+# hold's span), through rr_unbroken.
 rr_svc_do() {
   local u=$1 a=$2
+  local -a run=(command)
+  if [[ " ${RR_SVC_DID[*]} " == *" $u "* ]]; then run=(rr_unbroken); fi
   if [[ "$a" == enable || "$a" == enable+restart ]]; then
     echo "services: systemctl enable --now $u"
-    if ! systemctl enable --now "$u"; then echo "services: systemctl enable --now $u FAILED" >&2; return 1; fi
+    if ! "${run[@]}" systemctl enable --now "$u"; then echo "services: systemctl enable --now $u FAILED" >&2; return 1; fi
   fi
   if [[ "$a" == restart || "$a" == enable+restart ]]; then
     echo "services: systemctl restart $u"
-    if ! systemctl restart "$u"; then echo "services: systemctl restart $u FAILED" >&2; return 1; fi
+    if ! "${run[@]}" systemctl restart "$u"; then echo "services: systemctl restart $u FAILED" >&2; return 1; fi
   fi
   return 0
 }
+
+# rr_unbroken <command...>: run it with HUP, INT and TERM ignored. A Ctrl-C
+# or a hangup reaches the whole foreground process group, and a command does
+# not inherit the runner's traps (rr_hold_traps), only an ignored signal: so
+# the ssh and ufw restarts are not cut short (and reported FAILED) while the
+# runner itself only notes the signal for the hold.
+rr_unbroken() { ( trap '' HUP INT TERM; exec "$@" ); }
 
 # rr_svc_units: the restored units the etc phase enables, recomputed from the
 # staged archive (services may run in a later invocation than etc): staged
@@ -3694,7 +3704,7 @@ rr_services_steps() {
     echo "services: systemctl restart ufw"
     rr_hold_traps
     RR_SVC_DID+=(ufw)
-    if ! systemctl restart ufw; then echo "services: systemctl restart ufw FAILED" >&2; return 1; fi
+    if ! rr_unbroken systemctl restart ufw; then echo "services: systemctl restart ufw FAILED" >&2; return 1; fi
   fi
   if [[ -n "$RR_SVC_SSH" ]]; then
     if [[ $RR_HOLD_HUP -eq 1 || -n "$RR_HOLD_SIG" ]]; then
@@ -3917,11 +3927,12 @@ rr_services_hold() {
     echo "services: new login confirmed"
     return 0
   fi
-  # From here to the end of the revert a further Ctrl-C or TERM is ignored,
-  # not merely caught: a Ctrl-C reaches the whole foreground process group,
-  # and the commands the revert runs (cp, sshd, systemctl) inherit an ignored
-  # signal but not a trap, so none of them is cut short halfway.
-  trap '' INT TERM
+  # From here to the end of the revert a further Ctrl-C, TERM or hangup is
+  # ignored, not merely caught (where the output goes is settled above): a
+  # Ctrl-C or hangup reaches the whole foreground process group, and the
+  # commands the revert runs (cp, sshd, systemctl) inherit an ignored signal
+  # but not a trap, so none of them is cut short halfway (rr_unbroken).
+  trap '' HUP INT TERM
   if (( RR_HOLD_HUP == 1 )); then
     why="the session hung up $when"
   elif [[ -n "$RR_HOLD_SIG" ]]; then

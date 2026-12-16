@@ -1100,6 +1100,7 @@ t_grep 'services: ssh restarted on its pre-restore configuration' "$OUT" "INT du
 t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "INT during the steps: /etc/ssh identical to before the restore"
 t_grep 'services: incomplete: .*new login not confirmed, ssh put back' "$OUT" "INT during the steps: incomplete"
 t_grep 'restore run finished' "$OUT" "INT during the steps: the run reaches its normal end"
+t_nogrep 'FAILED' "$OUT" "INT during the steps: no restart cut short"
 # A hangup while ssh is being restarted (before the hold): caught, not exit
 # 129; ssh put back, the rest of the run in hold.log.
 new_env hold-hup-steps --etc
@@ -1113,6 +1114,9 @@ cat ${log:+"$log"} /dev/null >> "$ALL"
 t_eq "$RC" "0" "HUP during the steps: the run goes on to its end (exit 0, not 129)"
 t_grep 'hung up before the hold; putting ssh back' "${log:-/dev/null}" "HUP during the steps: caught, ssh put back (in hold.log)"
 t_grep 'restore run finished' "${log:-/dev/null}" "HUP during the steps: the rest of the run is in hold.log"
+t_grep 'services: ssh restarted on its pre-restore configuration' "${log:-/dev/null}" \
+  "HUP during the steps, and again during the revert: the revert's restart completes"
+t_nogrep 'FAILED' "${log:-/dev/null}" "HUP during the steps: no restart cut short"
 t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "HUP during the steps: /etc/ssh identical to before the restore"
 # A Ctrl-C right after ufw was restarted: ssh is not restarted at all, and the
 # hold goes straight to the ufw recovery.
@@ -1122,6 +1126,7 @@ t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "0" "INT after the ufw rest
 t_nogrep 'new login confirmed' "$OUT" "INT after the ufw restart: the queued ok is not taken"
 t_grep 'ufw disable' "$OUT" "INT after the ufw restart: the ufw recovery"
 t_grep 'services: incomplete: .*new login not confirmed' "$OUT" "INT after the ufw restart: incomplete"
+t_nogrep 'FAILED' "$OUT" "INT after the ufw restart: the ufw restart not cut short"
 
 # --- a unit that does not come up fails the check; a missing one is listed -------------
 
