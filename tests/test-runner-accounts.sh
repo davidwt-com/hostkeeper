@@ -74,8 +74,8 @@ new_env no
 snap before
 rr "no\n" "$ARC" accounts
 t_eq "$RC" "0" "no: exit 0"
-t_grep '^  account \+ bob uid=1001$' "$OUT" "no: preview lists the missing account"
-t_grep '^  account \+ carol uid=1002$' "$OUT" "no: preview lists the second missing account"
+t_grep '^  account \+ bob uid=1001 gid=1001\(bob\)$' "$OUT" "no: preview lists the missing account and its primary group"
+t_grep '^  account \+ carol uid=1002 gid=1002\(carol\)$' "$OUT" "no: preview lists the second missing account"
 t_grep '^  group \+ bob gid=1001$' "$OUT" "no: preview lists the missing primary group"
 t_grep '^  warn: alice exists with uid 1100, archive has 1000$' "$OUT" "no: uid mismatch is a warning"
 t_grep '^  account alice \+group sudo$' "$OUT" "no: existing account's group addition previewed"
@@ -92,6 +92,7 @@ t_nogrep 'oops|-grp' "$OUT" "no: invalid names are not printed"
 t_grep 'carol has no password hash in the archive' "$OUT" "no: empty hash noted"
 t_nogrep 'nobody|daemon' "$OUT" "no: accounts outside the human range ignored"
 t_grep '^accounts: 8 change\(s\)$' "$OUT" "no: change count (warnings, skips, refusals not counted)"
+t_grep 'refused: frank: primary gid 4242 has no valid group in the archive' "$OUT" "no: primary gid missing on both sides refused"
 t_grep 'accounts: skipped' "$OUT" "no: skipped"
 t_eq "$(acct_calls)" "" "no: no account tool called"
 same_as before "no"
@@ -103,6 +104,8 @@ snap before
 rr "yes\n" "$ARC" accounts
 t_eq "$RC" "0" "yes: exit 0"
 t_grep 'accounts: check ok' "$OUT" "yes: check ok"
+t_grep '^accounts: incomplete: 3 account\(s\) not restored' "$OUT" "yes: refusals make the phase incomplete, not done"
+t_nogrep '^accounts: done' "$OUT" "yes: ...and it never says done"
 want="groupadd -g 1001 bob
 useradd -u 1001 -g 1001 -d /home/bob -s /bin/zsh -M bob
 chpasswd -e
@@ -136,10 +139,25 @@ t_nogrep 'HASH' "$UNDO" "yes: undo record holds no hash"
 ARC="$(fx_archive "$E/a2" --accounts)"
 rr "" "$ARC" accounts
 t_eq "$RC" "0" "again: exit 0"
-t_grep '^accounts: already done$' "$OUT" "again: already done"
+t_grep '^accounts: incomplete: 3 account\(s\) not restored' "$OUT" "again: still incomplete, not already done"
+t_nogrep 'already done' "$OUT" "again: never already done while refusals remain"
+t_grep 'refused: dave: uid 1003 is taken by zed' "$OUT" "again: the refusals still show"
 t_nogrep 'apply this phase' "$OUT" "again: no prompt"
 t_eq "$(acct_calls)" "" "again: no account tool called"
 t_grep 'warn: alice exists with uid 1100' "$OUT" "again: the warning still shows"
+
+# With nothing refused: done, and a re-run is already done.
+new_env clean
+ARC="$(fx_archive "$E/a" --accounts-clean)"
+rr "yes\n" "$ARC" accounts
+t_eq "$RC" "0" "clean: exit 0"
+t_grep '^accounts: done' "$OUT" "clean: done"
+t_nogrep 'refused|incomplete' "$OUT" "clean: nothing refused"
+ARC="$(fx_archive "$E/a2" --accounts-clean)"
+rr "" "$ARC" accounts
+t_grep '^accounts: already done$' "$OUT" "clean again: already done"
+t_nogrep 'apply this phase' "$OUT" "clean again: no prompt"
+t_eq "$(acct_calls)" "" "clean again: no account tool called"
 
 # --- answered yes, host has no docker group ---------------------------------
 
@@ -202,7 +220,7 @@ snap before
 STUB_USERGROUPS=1 RR_TEST_FAIL_CHECK=accounts rr "yes\n" "$ARC" accounts
 t_eq "$RC" "2" "pregroup: exit 2"
 t_nogrep 'group \+ bob' "$OUT" "pregroup: an existing primary group is not created"
-t_grep '^  account \+ bob uid=1001$' "$OUT" "pregroup: account still offered"
+t_grep '^  account \+ bob uid=1001 gid=1001\(bob\)$' "$OUT" "pregroup: account still offered, on the same-named group"
 t_nogrep '^groupadd -g 1001 bob' <(sed -n '1,/^userdel /p' "$CALLS") "pregroup: apply did not create bob's group"
 t_grep '^groupadd -g 1001 bob$' "$CALLS" "pregroup: undo put back the group userdel took"
 t_grep 'userdel also removed group bob' "$OUT" "pregroup: says so"
@@ -224,6 +242,31 @@ rr "no\n" "$ARC" accounts
 t_grep 'refused: bob: primary group bob exists here with gid 1200, archive has 1001' "$OUT" \
   "gidclash: primary group name on another gid refuses the account"
 t_nogrep 'account \+ bob' "$OUT" "gidclash: bob not offered"
+
+# The archived primary GID is another group on this host: refused, never
+# created in that group (it could be sudo).
+new_env gidother
+printf 'ops:x:1001:\nops2:x:4242:\n' >> "$R/etc/group"
+rr "yes\n" "$ARC" accounts
+t_grep 'refused: bob: primary gid 1001 is group ops on this host, archive has bob; not created' "$OUT" \
+  "gidother: archive names the gid differently: refused"
+t_grep 'refused: frank: primary gid 4242 is group ops2 on this host and has no valid group in the archive' "$OUT" \
+  "gidother: archive does not name the gid: refused"
+t_nogrep 'account \+ (bob|frank)' "$OUT" "gidother: neither offered"
+t_nogrep '^useradd .*(bob|frank)' "$CALLS" "gidother: neither created"
+t_nogrep '^usermod -aG [a-z]+ (bob|frank)$' "$CALLS" "gidother: no groups for them either"
+t_grep '^useradd -u 1002 -g 1002 .* carol$' "$CALLS" "gidother: the other accounts still created"
+t_grep '^accounts: incomplete: 4 account\(s\) not restored' "$OUT" "gidother: counted as not restored"
+
+# A name the host gives to a system account is not the archive's person.
+new_env sysname
+sed -i 's/^alice:x:1100:1100:/alice:x:33:33:/' "$R/etc/passwd"
+rr "yes\n" "$ARC" accounts
+t_grep 'refused: alice: on this host it is a system account \(uid 33\); not restored, no groups added' "$OUT" \
+  "sysname: refused with the reason"
+t_nogrep 'account alice \+group' "$OUT" "sysname: no group additions offered"
+t_nogrep '^usermod .*alice' "$CALLS" "sysname: no usermod for it"
+t_grep '^alice:x:33:33::/home/alice:/bin/bash$' "$R/etc/passwd" "sysname: account unchanged"
 
 # --- no content leaks -------------------------------------------------------
 

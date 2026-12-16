@@ -46,6 +46,11 @@
 #
 # Hooks are called as conditions, so errexit does not apply inside them: they
 # must return nonzero themselves on failure. The current list is in $RR_LIST.
+#
+# A hook (list or preview) that refuses part of what the archive holds sets
+# RR_INCOMPLETE to a short reason ("2 account(s) not restored"). The phase
+# then ends "<phase>: incomplete: <reason>" instead of "done" or "already
+# done", so a re-run keeps saying so; it is not a failure (no rollback).
 
 RR_PHASES=(apt accounts sbin etc home root cron projects services)
 # Archive members release detection may read (see rr_archive_release).
@@ -57,6 +62,7 @@ RR_KEY_FILES=(authorized_keys authorized_keys2)
 RR_MEMBERS=""
 RR_RELEASE_FROM=""
 RR_PRUNED=()
+RR_INCOMPLETE=""
 
 ROOT=/
 BACKUP_ROOT=/var/backups/hostkeeper
@@ -128,13 +134,16 @@ rr_check_name() {
     || rr_refuse "bad archive name '$ARC_NAME' (expected YYYYMMDD-HHMMSS.tar.gz)"
   [[ -f "$ARCHIVE" ]] || rr_refuse "no such archive: $ARCHIVE"
   # One full read proves the archive is readable and notes the type ("-" =
-  # regular file) of the members release detection may need.
+  # regular file) of the members release detection may need, and, as
+  # "o home/<x>/ <owner>/<group>", the recorded owner of each top-level home
+  # directory (for rr_home_refusals).
   RR_MEMBERS="$(
     set -o pipefail
     LC_ALL=C tar -tvzf "$ARCHIVE" 2> /dev/null \
       | awk -v want="${RR_RELEASE_FILES[*]}" '
           BEGIN { n = split(want, w, " "); for (i = 1; i <= n; i++) c[w[i]] = 1 }
-          ($6 in c) { print substr($1, 1, 1) " " $6 }'
+          ($6 in c) { print substr($1, 1, 1) " " $6 }
+          NF == 6 && substr($1, 1, 1) == "d" && $6 ~ /^home\/[^\/]+\/$/ { print "o " $6 " " $2 }'
   )" || rr_refuse "archive is not a readable tar.gz: $ARCHIVE"
   STAGE="$BACKUP_ROOT/restore/${ARC_NAME%.tar.gz}"
   # The pid keeps two runs started in the same second apart.
@@ -487,6 +496,7 @@ rr_rollback() {
 rr_run_phase() {
   local phase=$1 rc=0
   RR_LIST="$WORK/$phase.list0"
+  RR_INCOMPLETE=""
   : > "$RR_LIST"
   if rr_has_hook "$phase" list && ! "rr_${phase}_list" > "$RR_LIST"; then
     echo "$phase: could not list the archive's paths; nothing written" >&2
@@ -508,7 +518,11 @@ rr_run_phase() {
     exit 2
   fi
   if (( PREVIEW_COUNT == 0 )); then
-    echo "$phase: already done"
+    if [[ -n "$RR_INCOMPLETE" ]]; then
+      echo "$phase: incomplete: $RR_INCOMPLETE (refused above); nothing else to change"
+    else
+      echo "$phase: already done"
+    fi
     return 0
   fi
   echo "$phase: $PREVIEW_COUNT change(s)"
@@ -555,7 +569,11 @@ rr_run_phase() {
     echo "stopping: later phases were not offered" >&2
     exit 2
   fi
-  echo "$phase: done (overwritten files kept under $PRE_DIR/$phase/)"
+  if [[ -n "$RR_INCOMPLETE" ]]; then
+    echo "$phase: incomplete: $RR_INCOMPLETE (refused above); the rest applied (overwritten files kept under $PRE_DIR/$phase/)"
+  else
+    echo "$phase: done (overwritten files kept under $PRE_DIR/$phase/)"
+  fi
 }
 
 # rr_is_pkg_owned <host-abs-path>: 0 when the HOST's dpkg database lists the
@@ -639,7 +657,8 @@ rr_find_list() {
 rr_key_accounts() {
   case "$1" in
     home) if [[ -d "$STAGE/home" && ! -L "$STAGE/home" ]]; then
-            (cd "$STAGE" && find home -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+            (cd "$STAGE" && find home -mindepth 1 -maxdepth 1 -type d -print0 | sort -z) \
+              | rr_home_drop_refused
           fi ;;
     root) if [[ -d "$STAGE/root" && ! -L "$STAGE/root" ]]; then printf 'root\0'; fi ;;
   esac
@@ -881,8 +900,73 @@ rr_sbin_check() {
 }
 rr_phase_sbin() { rr_run_phase sbin; }
 
-rr_home_list() { rr_account_list home; }
-rr_home_preview() { rr_merge_keys home preview; }
+# Homes whose account is not on this host. Extraction keeps an archived
+# owner's NAME when this host has that account, and otherwise the archived
+# UID, which here may belong to someone else (an account the accounts phase
+# refused because its UID is taken). So a staged home/<x> is restored only
+# when its owner is known to be a human account on this host:
+#   - the owner is the archived account whose home is /home/<x>, else the
+#     owner name the archive recorded for the directory (RR_MEMBERS);
+#   - a name: restored only if this host has that account with a UID in
+#     RR_ACC_UID_MIN..RR_ACC_UID_MAX;
+#   - only a number recorded: restored only if it is outside that range
+#     (root- or system-owned: the same number on every host);
+#   - nothing known: refused.
+# A refused home is left out entirely (its files and its key merge), listed,
+# and makes the phase "incomplete".
+RR_HOME_REFUSED=()
+
+# rr_home_refusals: sets RR_HOME_REFUSED (and RR_INCOMPLETE). Prints nothing:
+# it runs inside the list hook, whose stdout is the list.
+rr_home_refusals() {
+  local h own rec u
+  RR_HOME_REFUSED=()
+  [[ -d "$STAGE/home" && ! -L "$STAGE/home" ]] || return 0
+  rr_accounts_host
+  while IFS= read -r -d '' h; do
+    own=""
+    if [[ -f "$STAGE/etc/passwd" && ! -L "$STAGE/etc/passwd" ]]; then
+      own="$(RR_H="/$h" awk -F: '$6 == ENVIRON["RR_H"] || $6 == ENVIRON["RR_H"] "/" { print $1; exit }' \
+               "$STAGE/etc/passwd")"
+    fi
+    if [[ -z "$own" ]]; then
+      rec="$(printf '%s\n' "$RR_MEMBERS" | RR_H="$h/" awk '$1 == "o" && $2 == ENVIRON["RR_H"] { print $3; exit }')"
+      own="${rec%%/*}"
+    fi
+    if [[ "$own" =~ ^[0-9]{1,10}$ ]]; then
+      if (( 10#$own < RR_ACC_UID_MIN || 10#$own > RR_ACC_UID_MAX )); then continue; fi
+    elif [[ -n "$own" ]]; then
+      u="${RR_HU[$own]:-}"
+      if [[ "$u" =~ $RR_ACC_NUM_RE ]] && (( u >= RR_ACC_UID_MIN && u <= RR_ACC_UID_MAX )); then continue; fi
+    fi
+    RR_HOME_REFUSED+=("$h")
+  done < <(cd "$STAGE" && find home -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
+  if (( ${#RR_HOME_REFUSED[@]} > 0 )); then
+    RR_INCOMPLETE="${#RR_HOME_REFUSED[@]} home(s) not restored"
+  fi
+  return 0
+}
+
+# rr_home_drop_refused: filter a NUL list, dropping every path at or under a
+# refused home.
+rr_home_drop_refused() {
+  perl -0ne '
+    BEGIN { %r = map { $_ => 1 } splice @ARGV }
+    chomp;
+    print "$_\0" unless m{^(home/[^/]+)} && $r{$1};' -- "${RR_HOME_REFUSED[@]}"
+}
+
+rr_home_list() {
+  rr_home_refusals
+  rr_account_list home | rr_home_drop_refused
+}
+rr_home_preview() {
+  local h
+  for h in "${RR_HOME_REFUSED[@]}"; do
+    echo "  refused: $(rr_log_name "$h"): its account is not on this host; nothing under it restored"
+  done
+  rr_merge_keys home preview
+}
 rr_home_apply() { rr_merge_keys home apply; }
 rr_phase_home() { rr_run_phase home; }
 
@@ -1439,12 +1523,13 @@ rr_accounts_group_line() {
 
 # rr_accounts_preview: plan and list the changes. Counted (PREVIEW_COUNT):
 #   group + <g> gid=<gid>        a missing primary group, created first
-#   account + <name> uid=<uid>   a missing account
+#   account + <name> uid=<uid> gid=<gid>(<group>)   a missing account
 #   account <name> +group <g>    a supplementary group the host has
-# Listed, not counted: warnings (an existing account with another UID, a
-# primary GID that is another group here), skipped groups (not on this
-# host), notes (no hash: the account stays locked) and refusals. An invalid
-# name is refused by its line number and never printed.
+# Listed, not counted: warnings (an existing account with another UID),
+# skipped groups (not on this host), notes (no hash: the account stays
+# locked) and refusals. An invalid name is refused by its line number and
+# never printed. Every refused human account (RR_ACC_REFUSED) makes the
+# phase "incomplete".
 rr_accounts_preview() {
   local pf="$STAGE/etc/passwd" gf="$STAGE/etc/group"
   local line ln c n p u g gecos home shell pg newg
@@ -1491,13 +1576,22 @@ rr_accounts_preview() {
       continue
     fi
     if [[ -n "${seen[$n]:-}" ]]; then
-      echo "  refused: $n: archived account line $ln repeats the name; not restored"
+      echo "  refused: $n: archived account line $ln repeats the name; that line is not restored"
+      RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
       continue
     fi
     seen[$n]=1
 
-    # Existing: UID, password and shell stay as they are; groups only.
+    # Existing: UID, password and shell stay as they are; groups only. A
+    # name the host gives to a system account (www-data, root ...) is not the
+    # archive's person: it gets nothing.
     if [[ -n "${RR_HU[$n]:-}" ]]; then
+      if [[ ! "${RR_HU[$n]}" =~ $RR_ACC_NUM_RE ]] \
+         || (( RR_HU[$n] < RR_ACC_UID_MIN || RR_HU[$n] > RR_ACC_UID_MAX )); then
+        echo "  refused: $n: on this host it is a system account (uid ${RR_HU[$n]}); not restored, no groups added"
+        RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
+        continue
+      fi
       if [[ "${RR_HU[$n]}" != "$u" ]]; then
         echo "  warn: $n exists with uid ${RR_HU[$n]}, archive has $u"
       fi
@@ -1510,12 +1604,20 @@ rr_accounts_preview() {
       RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
       continue
     fi
-    # The primary group: used by GID if the host has it, else created first
-    # with the archive's name and GID.
+    # The primary group: the host's group at that GID only when the archive
+    # names it the same (else it is some other, possibly privileged, group
+    # here, such as sudo); created first with the archive's name and GID
+    # when the host has neither.
     pg="${RR_AGN[$g]:-}" newg=-
     if [[ -n "${RR_HGN[$g]:-}" ]]; then
-      if [[ -n "$pg" && "${RR_HGN[$g]}" != "$pg" ]]; then
-        echo "  warn: $n: primary gid $g is group ${RR_HGN[$g]} on this host, archive has $pg"
+      if [[ -z "$pg" ]]; then
+        echo "  refused: $n: primary gid $g is group ${RR_HGN[$g]} on this host and has no valid group in the archive; not created"
+        RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
+        continue
+      elif [[ "${RR_HGN[$g]}" != "$pg" ]]; then
+        echo "  refused: $n: primary gid $g is group ${RR_HGN[$g]} on this host, archive has $pg; not created"
+        RR_ACC_REFUSED=$((RR_ACC_REFUSED + 1))
+        continue
       fi
     elif [[ -z "$pg" ]]; then
       echo "  refused: $n: primary gid $g has no valid group in the archive; not created"
@@ -1531,7 +1633,7 @@ rr_accounts_preview() {
       PREVIEW_COUNT=$((PREVIEW_COUNT + 1))
       RR_HG[$pg]=$g RR_HGN[$g]=$pg RR_HGM[$pg]=",,"
     fi
-    echo "  account + $n uid=$u"
+    echo "  account + $n uid=$u gid=$g($pg)"
     PREVIEW_COUNT=$((PREVIEW_COUNT + 1))
     if ! rr_accounts_has_hash "$n"; then
       echo "  note: $n has no password hash in the archive; the account stays locked"
@@ -1556,6 +1658,7 @@ rr_accounts_preview() {
       RR_HGM[$g]+="$n,"
     done
   done
+  if (( RR_ACC_REFUSED > 0 )); then RR_INCOMPLETE="$RR_ACC_REFUSED account(s) not restored"; fi
   return 0
 }
 
@@ -1600,7 +1703,8 @@ rr_accounts_apply() {
 # rr_accounts_check: every account this run created is on the host with the
 # archived UID, and every planned membership is in place. Accounts refused in
 # the preview (with their reason) are not counted against the check: one bad
-# archive line must not roll back every good account; they are named again.
+# archive line must not roll back every good account. They make the phase end
+# "incomplete" instead of "done" (RR_INCOMPLETE), on this run and every re-run.
 rr_accounts_check() {
   local rec n u g home shell newg ok=0
   rr_accounts_host
@@ -1618,9 +1722,6 @@ rr_accounts_check() {
       ok=1
     fi
   done
-  if (( RR_ACC_REFUSED > 0 )); then
-    echo "  not restored: $RR_ACC_REFUSED archived account(s) refused above"
-  fi
   return $ok
 }
 

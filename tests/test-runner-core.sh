@@ -396,6 +396,30 @@ signal_test INT 130
 # A dropped ssh session sends HUP: the staged secrets must go then too.
 signal_test HUP 129
 
+# --- homes whose account is not on this host --------------------------------
+
+# accounts refuses dave (his UID 1003 is zed's here), so home must not hand
+# /home/dave, staged with UID 1003, to zed: refused, nothing under it written,
+# no key merge. bob and carol, created by accounts in the same run, are fine.
+new_env homeacct --accounts
+ARC="$(fx_archive "$E/a" --accounts)"
+rr "yes\nyes\n" "$ARC" accounts home
+t_eq "$RC" "0" "homeacct: exit 0"
+t_grep '^  refused: home/dave: its account is not on this host' "$OUT" "homeacct: dave's home refused"
+t_nofile "$R/home/dave" "homeacct: nothing under /home/dave restored"
+t_nogrep 'home/dave/' "$OUT" "homeacct: no path under it previewed"
+t_nogrep 'key \+ dave' "$OUT" "homeacct: no key merge for it"
+t_file "$R/home/bob/bob.txt" "homeacct: a home whose account was just created is restored"
+t_file "$R/home/alice/media/photo.txt" "homeacct: an existing account's home is restored"
+t_grep '^home: incomplete: 1 home\(s\) not restored' "$OUT" "homeacct: home reports incomplete, not done"
+
+# Without the accounts phase, bob and carol are not on this host either.
+new_env homeonly --accounts
+ARC="$(fx_archive "$E/a" --accounts)"
+rr "no\n" "$ARC" home
+t_grep '^  refused: home/bob: its account is not on this host' "$OUT" "homeonly: a home whose account is missing is refused"
+t_nogrep 'refused: home/alice' "$OUT" "homeonly: an existing human account's home is not"
+
 # --- no content leaks -------------------------------------------------------
 
 t_nogrep "$FX_SENTINEL" "$ALL" "no run printed file contents or key bodies"

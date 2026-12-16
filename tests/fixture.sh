@@ -37,6 +37,8 @@
 #         --accounts            adds the account files the accounts phase
 #                               reads (see _fx_accounts_archive); applied
 #                               after --etc, whose passwd it replaces
+#         --accounts-clean      the same without the accounts that are
+#                               refused (nothing for the phase to refuse)
 #
 #   fx_root <dir> [--codename C] [--etc] [--apt] [--accounts]
 #       builds a target tree (the "fresh host") to restore into. --etc adds
@@ -246,13 +248,21 @@ FX_HASH_DAVE="\$6\$fxsalt3\$DAVEHASH-${FX_SENTINEL}"
 #   bob    uid 1001, /bin/zsh: missing on the host, and so is his primary
 #          group; in sudo, docker and media (media is not on the host)
 #   carol  uid 1002: missing; her shadow hash is empty (left locked)
-#   dave   uid 1003: missing, but the host gives uid 1003 to zed (refused)
+#   dave   uid 1003: missing, but the host gives uid 1003 to zed (refused);
+#          the archive holds /home/dave with a file and a login key
 #   -oops  uid 1004: an invalid name (refused, never passed to a tool)
+#   frank  uid 1005: primary gid 4242, which the archive's group file lacks
+#          (refused; a test gives the host a gid 4242 group)
 #   daemon and nobody: outside the human range (ignored)
 # A group with an invalid name lists bob; it must never reach a tool.
+# With "clean" as <mode>, dave, -oops, frank and the invalid group are left
+# out, so nothing is refused.
+FX_KEY_DAVE="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5-DAVE-${FX_SENTINEL} dave@oldbox"
 _fx_accounts_archive() {
-  local s=$1
+  local s=$1 mode=${2:-}
   mkdir -p "$s/etc"
+  _fx_file "$s/home/dave/dave.txt" 644 'dave file'
+  _fx_keys "$s/home/dave/.ssh/authorized_keys" "$FX_KEY_DAVE"
   cat > "$s/etc/passwd" <<EOF
 root:x:0:0:root ${FX_SENTINEL}:/root:/bin/bash
 daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin
@@ -261,6 +271,7 @@ bob:x:1001:1001:Bob ${FX_SENTINEL}:/home/bob:/bin/zsh
 carol:x:1002:1002:Carol ${FX_SENTINEL}:/home/carol:/bin/bash
 dave:x:1003:1003:Dave ${FX_SENTINEL}:/home/dave:/bin/bash
 -oops:x:1004:1004:Oops ${FX_SENTINEL}:/home/oops:/bin/sh
+frank:x:1005:4242:Frank ${FX_SENTINEL}:/home/frank:/bin/bash
 nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin
 EOF
   cat > "$s/etc/group" <<EOF
@@ -282,6 +293,11 @@ bob:${FX_HASH_BOB}:20000:0:99999:7:::
 carol::20000:0:99999:7:::
 dave:${FX_HASH_DAVE}:20000:0:99999:7:::
 EOF
+  if [[ "$mode" == clean ]]; then
+    sed -i -E '/^(dave|-oops|frank):/d' "$s/etc/passwd"
+    sed -i '/^-grp:/d' "$s/etc/group"
+    rm -rf "$s/home/dave"
+  fi
   chmod 644 "$s/etc/passwd" "$s/etc/group"
   chmod 640 "$s/etc/shadow"
 }
@@ -321,6 +337,7 @@ fx_archive() {
       --apt) apt=1; shift ;;
       --no-pkg-list) pkglist=0; shift ;;
       --accounts) accounts=1; shift ;;
+      --accounts-clean) accounts=2; shift ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -357,6 +374,7 @@ fx_archive() {
 
   if [[ $etc -eq 1 ]]; then _fx_etc_archive "$src"; fi
   if [[ $accounts -eq 1 ]]; then _fx_accounts_archive "$src"; fi
+  if [[ $accounts -eq 2 ]]; then _fx_accounts_archive "$src" clean; fi
 
   # sbin: one of each change kind against fx_root (changed, new, new dir,
   # newline-named new file, dir with a different mode, file with the same
