@@ -308,6 +308,28 @@ t_grep 'refused: root/app/ghost\.txt \(project app\): its owner \(ghostowner\) i
 t_nofile "$R/root/app/ghost.txt" "owners: and not written"
 t_grep 'projects: incomplete: 1 path\(s\) in projects' "$OUT" "owners: incomplete"
 
+# --- a project file the host archive also holds is left to home/root ---------------------
+
+# A healthy host: /root/app/docker-compose.yml is in the host archive (the
+# root phase restores it, newer) and in the project's own, older archive.
+# projects must not put the older copy over it.
+new_env leftroot
+mkdir -p "$E/ov/root/app"
+printf 'services: {} # newer, from the host archive\n' > "$E/ov/root/app/docker-compose.yml"
+ARC="$(fx_archive "$E/a" --project-volume p_data --overlay "$E/ov")"
+rr "" "$ARC" projects
+t_nogrep 'root/app/docker-compose\.yml$' <(grep -E '^  [<>ch.*][^ ]* ' "$OUT") \
+  "left to root: the preview lists no change for the compose file"
+t_grep '^  left to the root phase: /root/app/docker-compose\.yml \(project app\)$' "$OUT" "left to root: listed as left to the root phase"
+t_grep '^  >f\+{9} root/app/conf/app\.conf$' "$OUT" "left to root: a project file the host archive lacks is still restored"
+t_nogrep 'no compose file restored' "$OUT" "left to root: no missing-compose warning"
+t_nogrep 'incomplete' "$OUT" "left to root: not counted as refused"
+rr "yes\nyes\n" "$ARC" root projects
+t_eq "$RC" "0" "left to root: root then projects, exit 0"
+t_eq "$(head -1 "$R/root/app/docker-compose.yml" 2>/dev/null)" "services: {} # newer, from the host archive" \
+  "left to root: the host archive's copy stays"
+t_grep 'projects: check ok' "$OUT" "left to root: projects check ok"
+
 # ============================== services ======================================
 
 # rules <ports...>: the host's restored ufw rules, allowing each port, for

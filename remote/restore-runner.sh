@@ -2440,6 +2440,11 @@ rr_projects_members() {
 #   $WORK/proj.<proj>.files  the project's own members, restored to $ROOT;
 #   $WORK/proj.<proj>.refused  NUL records "<path>\0<reason>\0", members not
 #                            restored (with everything under them, unlisted);
+#   $WORK/proj.<proj>.left   NUL list of members the host archive itself holds
+#                            as a file or symlink (in $STAGE): the home/root
+#                            phase restores those, from the newer host backup,
+#                            so the project's older copy must not overwrite
+#                            them (a re-run of projects after root would);
 #   $WORK/proj.<proj>.void   the reason, when the whole project is refused.
 # The project directory is the directory of the archive's compose file(s)
 # (compose-backup takes them from there). With none, with compose files in
@@ -2464,10 +2469,10 @@ rr_projects_members() {
 # that no path is written twice in a phase.
 rr_projects_sort() {
   local p=$1
-  RR_X="$STAGE/.projects/$p" RR_T="${ROOT%/}" RR_W="$WORK/proj.$p" RR_C="$WORK/proj.claimed" \
+  RR_X="$STAGE/.projects/$p" RR_T="${ROOT%/}" RR_W="$WORK/proj.$p" RR_C="$WORK/proj.claimed" RR_S="$STAGE" \
   RR_UN="$(printf '%s\n' "${!RR_HU[@]}")" RR_GN="$(printf '%s\n' "${!RR_HG[@]}")" \
   RR_CF="$(printf '%s\n' "${RR_COMPOSE_FILES[@]}")" perl -e '
-    my ($x, $t, $w, $cf) = @ENV{qw(RR_X RR_T RR_W RR_C)};
+    my ($x, $t, $w, $cf, $s) = @ENV{qw(RR_X RR_T RR_W RR_C RR_S)};
     my %hu = map { $_ => 1 } grep { length } split /\n/, $ENV{RR_UN};
     my %hg = map { $_ => 1 } grep { length } split /\n/, $ENV{RR_GN};
     my %compose = map { $_ => 1 } split /\n/, $ENV{RR_CF};
@@ -2514,7 +2519,7 @@ rr_projects_sort() {
              : exists $pd{""} ? "its compose file is not in a directory" : "";
     if ($void ne "") {
       open(my $o, ">", "$w.void") or die; print $o $void; close $o or die;
-      $write->("$w.files"); $write->("$w.refused"); $write->("$w.vols");
+      $write->("$w.files"); $write->("$w.refused"); $write->("$w.vols"); $write->("$w.left");
       exit 0;
     }
     my ($pd) = keys %pd;
@@ -2540,10 +2545,11 @@ rr_projects_sort() {
       $bad{$n} = 1;
       push @refused, [$n, $why];
     }
-    my %keep;
+    my (%keep, @left);
     FILE: for my $n (@files) {
       next if $claimed{$n} || $anc{$n} || $vanc{$n};
       for my $a ($ancestors->($n), $n) { next FILE if $bad{$a} }
+      if (-l "$s/$n" || -f "$s/$n") { push @left, $n; next FILE }
       $keep{$n} = 1;
       for my $a ($ancestors->($n)) {
         next if $keep{$a} || $claimed{$a};
@@ -2556,6 +2562,7 @@ rr_projects_sort() {
     my @top = grep { my $r = $_; !grep { $bad{$_} } $ancestors->($r->[0]) } @refused;
     $write->("$w.refused", map { @$_ } @top);
     $write->("$w.files", sort keys %keep);
+    $write->("$w.left", sort @left);
     open(my $o, ">>", $cf) or die; print $o map { "$_\0" } sort keys %keep; close $o or die;
     open(my $v, ">", "$w.vols") or die;
     for my $i (0 .. $#vols) {
@@ -2607,6 +2614,13 @@ rr_projects_stage() {
       RR_PROJ_NOTES+=("  refused: $(rr_log_name "$d") (project $p): $why; not restored")
       RR_PROJ_PATHS=$((RR_PROJ_PATHS + 1))
     done < "$WORK/proj.$p.refused"
+    while IFS= read -r -d '' d; do
+      case "$d" in
+        home/*) why=home ;; root/*) why=root ;; usr/local/sbin/*) why=sbin ;;
+        var/spool/cron/*) why=cron ;; *) why=other ;;
+      esac
+      RR_PROJ_NOTES+=("  left to the $why phase: /$(rr_log_name "$d") (project $p)")
+    done < "$WORK/proj.$p.left"
     i=0
     while IFS= read -r -d '' d && IFS= read -r -d '' v; do
       if [[ ! "$v" =~ $RR_VOL_NAME_RE ]]; then
@@ -2702,7 +2716,7 @@ rr_projects_preview() {
     c=0
     for l in "${RR_COMPOSE_FILES[@]}"; do
       if perl -0ne 'BEGIN { $f = shift } chomp; if (m{(?:^|/)\Q$f\E$}) { $hit = 1; last } END { exit !$hit }' \
-           "$l" "$list"; then c=1; fi
+           "$l" "$list" "$WORK/proj.$p.left"; then c=1; fi
     done
     if (( c == 0 )); then echo "  warn: project $p: no compose file restored from its archive"; fi
   done
