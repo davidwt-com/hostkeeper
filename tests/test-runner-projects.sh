@@ -407,7 +407,8 @@ for case in "dports|-A ufw-user-input -p tcp -m multiport --dports 80,22,443 -j 
             "range|-A ufw-user-input -p tcp -m multiport --dports 20:30 -j ACCEPT" \
             "limit|-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --set|-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --update --seconds 30 --hitcount 6 -j ufw-user-limit|-A ufw-user-input -p tcp --dport 22 -j ufw-user-limit-accept" \
             "udp-drop|-A ufw-user-input -p udp --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
-            "other-port-drop|-A ufw-user-input -p tcp --dport 2222 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
+            "other-port-drop|-A ufw-user-input -p tcp --dport 2222 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
+            "app-profile|-A ufw-user-input -p tcp --dport 22 -j ACCEPT -m comment --comment 'dapp_OpenSSH'"; do
   label="${case%%|*}"
   IFS='|' read -r -a lines <<< "${case#*|}"
   new_env "svc-$label"
@@ -471,6 +472,51 @@ for case in "-A ufw-user-input -p tcp --sport 22 -j ACCEPT" \
 done
 t_eq "$(ufw_probe "-A ufw-user-input -p tcp --dport 2222 -j ACCEPT")" "ALLOWS" "rr_ufw_allows 2222: a plain accept for 2222 allows"
 
+# ufw_check <port> <before.rules line, or ""> <user.rules line>...: rr_ufw_allows
+# on these rules, sourced.
+ufw_check() {
+  local port=$1 before=$2
+  shift 2
+  (
+    source "$RUNNER"
+    ROOT="$T_TMP/ufw-check"
+    rm -rf "$ROOT"
+    mkdir -p "$ROOT/etc/ufw"
+    { echo "*filter"; printf '%s\n' "$@"; echo "COMMIT"; } > "$ROOT/etc/ufw/user.rules"
+    if [[ -n "$before" ]]; then
+      { echo "*filter"; echo "$before"; echo "COMMIT"; } > "$ROOT/etc/ufw/before.rules"
+    fi
+    if rr_ufw_allows user.rules ufw "$port"; then echo ALLOWS; else echo blocks; fi
+  )
+}
+ACC22="-A ufw-user-input -p tcp --dport 22 -j ACCEPT"
+# ufw's app-profile forms (ufw allow / limit OpenSSH) carry a comment match: inert.
+for case in "app|-A ufw-user-input -p tcp --dport 22 -j ACCEPT -m comment --comment 'dapp_OpenSSH'" \
+            "app-limit|-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --set -m comment --comment 'dapp_OpenSSH'|-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -m recent --update --seconds 30 --hitcount 6 -j ufw-user-limit -m comment --comment 'dapp_OpenSSH'|-A ufw-user-input -p tcp --dport 22 -j ufw-user-limit-accept -m comment --comment 'dapp_OpenSSH'" \
+            "app-multiport|-A ufw-user-input -p tcp -m multiport --dports 22 -j ACCEPT -m comment --comment 'dapp_OpenSSH'" \
+            "udp-num-drop|-A ufw-user-input -p 17 --dport 22 -j DROP|$ACC22"; do
+  IFS='|' read -r -a lines <<< "${case#*|}"
+  t_eq "$(ufw_check 22 "" "${lines[@]}")" "ALLOWS" "rr_ufw_allows 22, ${case%%|*}: allows"
+done
+for case in "goto|-A ufw-user-input -p tcp --dport 22 -g hk-chain|$ACC22" \
+            "goto-long|-A ufw-user-input -p tcp --dport 22 --goto hk-chain|$ACC22" \
+            "insert-after|$ACC22|-I ufw-user-input -p tcp --dport 22 -j DROP" \
+            "insert-long|$ACC22|--insert ufw-user-input -s ::1 -p tcp --dport 22 -j REJECT" \
+            "append-long|--append ufw-user-input -p tcp --dport 22 -j DROP|$ACC22" \
+            "proto-6|-A ufw-user-input -p 6 --dport 22 -j DROP|$ACC22" \
+            "proto-unknown|-A ufw-user-input -p hkproto --dport 22 -j DROP|$ACC22"; do
+  IFS='|' read -r -a lines <<< "${case#*|}"
+  t_eq "$(ufw_check 22 "" "${lines[@]}")" "blocks" "rr_ufw_allows 22, ${case%%|*}: blocks"
+done
+# before.rules: a drop for another protocol does not block; tcp by number,
+# or a negated protocol, does.
+t_eq "$(ufw_check 22 "-A ufw-before-input -p udp -m multiport --dports 20:30 -j DROP" "$ACC22")" "ALLOWS" \
+  "rr_ufw_allows 22, before.rules udp drop over the port: allows"
+t_eq "$(ufw_check 22 "-A ufw-before-input -p 6 --dport 22 -j DROP" "$ACC22")" "blocks" \
+  "rr_ufw_allows 22, before.rules drop for proto 6: blocks"
+t_eq "$(ufw_check 22 "-A ufw-before-input ! -p udp --dport 22 -j DROP" "$ACC22")" "blocks" \
+  "rr_ufw_allows 22, before.rules negated-protocol drop: blocks"
+
 # --- a drop for the ssh port in the restored before/after rules blocks too --------------
 
 for case in "before|before.rules|-A ufw-before-input -p tcp --dport 22 -j DROP|warn: ufw rules do not allow ssh port 22$" \
@@ -515,6 +561,12 @@ t_nogrep '^systemctl (restart|enable|start)[a-z -]* ufw' "$CALLS" "lock-out, ufw
 STUB_SYSTEMCTL_NOUNIT=ufw STUB_SSHD_PORT=2222 STUB_SS_PORTS=22 STUB_SYSTEMCTL_SINCE="ssh=946684800" \
   rr "yes\n" "$ARC" services
 t_grep '^systemctl restart ssh$' "$CALLS" "lock-out, ufw not installed: ssh restarted"
+
+# When the ports cannot be determined, the ssh refusal says that.
+STUB_SS_FAIL=1 STUB_SYSTEMCTL_SINCE="ssh=946684800" rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: ufw is active and the ssh ports could not be determined' "$OUT" \
+  "lock-out, ports unknown: the ssh refusal says why"
+t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "lock-out, ports unknown: ssh not restarted"
 
 # The firewall is checked again right before ssh: here sshd's listener moves
 # to 2222 between the preview (ss calls 1 and 2) and the apply.

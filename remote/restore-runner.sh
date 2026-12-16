@@ -2783,6 +2783,7 @@ RR_SVC_UFW=0        # ufw is enabled (RR_SVC_UFW_EN) and restarted
 RR_SVC_UFW_EN=0
 RR_SVC_SSH=""       # ssh's action (rr_svc_state), "" when ssh is left alone
 RR_SVC_PORTS=""     # the ssh ports rr_ufw_gate found admitted
+RR_UFW_FAIL=""      # why rr_ufw_gate last failed: ports or rules
 RR_SVC_DID=()       # ssh and ufw, once the apply acted on them (the reminder)
 
 # rr_svc_conf <unit>: the unit's configuration, as ROOT-relative paths (that
@@ -2934,25 +2935,33 @@ rr_ufw_v6() {
 # (restored) ufw rules let TCP to <port> in for everyone: user.rules with
 # chains ufw-*, user6.rules with ufw6-*. Fails closed throughout.
 #
-# The <prefix>-user-input rules are read in order, as ufw applies them. A
+# The <prefix>-user-input rules are read (-A/--append, and -I/--insert); a
 # rule that cannot match the port is passed over: one naming other
 # destination ports only (--dport, or a --dports list or range; whole
-# numbers, so 22 is not 2222), or one for another protocol than tcp. A
-# negated match (!) can match anything, so it is never passed over. Of the
-# rest:
+# numbers, so 22 is not 2222), or one for a known protocol other than tcp
+# (RR_UFW_NOT_TCP; an unknown name or number counts as tcp). A negated match
+# (!) can match anything, so it is never passed over. Of the rest:
 #   - an ACCEPT, or <prefix>-user-limit-accept (ufw limit), allows only when
 #     it names the port as a destination port and carries nothing else but
-#     -p and -m tcp/multiport: no source or destination address, interface,
-#     source port, state or other match (after a migration the operator's
-#     address, the host's and its interface names may all differ). Any other
-#     ACCEPT decides nothing;
-#   - a rule with no target, or -j <prefix>-user-limit (the rate-limit rule
+#     -p, -m tcp/multiport and a comment (-m comment --comment <one word>,
+#     which ufw adds for app profiles): no source or destination address,
+#     interface, source port, state or other match (after a migration the
+#     operator's address, the host's and its interface names may all
+#     differ). Any other ACCEPT decides nothing;
+#   - a rule with no target, or with <prefix>-user-limit (the rate-limit rule
 #     ufw writes before its limit-accept), decides nothing;
-#   - any other target (DROP, REJECT, RETURN, a custom chain ...) blocks,
-#     restricted or not: a drop for one source may be the operator's own.
+#   - any other target, by -j or -g (DROP, REJECT, RETURN, a custom chain,
+#     LOG ...), blocks, restricted or not: a drop for one source may be the
+#     operator's own.
+# The appended rules are read in order, and the first that decides, decides.
+# An inserted rule may land anywhere in front of them, so one that would
+# block blocks, and an inserted accept never counts. (ufw itself writes only
+# -A here.)
 # The rules ufw loads around these, before.rules and after.rules (before6 and
 # after6 for user6.rules), block when any DROP or REJECT in them names the
-# port as a destination port; one that is a symlink blocks too.
+# port as a destination port, but for a known protocol other than tcp; one
+# that is a symlink blocks too.
+RR_UFW_NOT_TCP="udp udplite icmp ipv6-icmp icmpv6 sctp dccp esp ah gre 17 1 58 132 33 50 51 47 136"
 rr_ufw_allows() {
   local d="${ROOT%/}/etc/ufw" f="${ROOT%/}/etc/ufw/$1" v="" x
   [[ -f "$f" && ! -L "$f" ]] || return 1
@@ -2962,7 +2971,7 @@ rr_ufw_allows() {
     if [[ -L "$d/$x" ]]; then return 1; fi
     if [[ -f "$d/$x" ]]; then around+=("$d/$x"); fi
   done
-  if (( ${#around[@]} > 0 )) && ! awk -v port="$3" '
+  if (( ${#around[@]} > 0 )) && ! awk -v port="$3" -v nottcp="$RR_UFW_NOT_TCP" '
       function inlist(s, p,   n, a, i, r) {
         n = split(s, a, ",")
         for (i = 1; i <= n; i++) {
@@ -2974,19 +2983,24 @@ rr_ufw_allows() {
         }
         return 0
       }
-      $1 == "-A" || $1 == "-I" {
-        tgt = ""; hit = 0
+      BEGIN { n = split(nottcp, a, " "); for (i = 1; i <= n; i++) other[a[i]] = 1 }
+      $1 == "-A" || $1 == "-I" || $1 == "--append" || $1 == "--insert" {
+        tgt = ""; hit = 0; neg = 0; proto = ""
         for (i = 2; i <= NF; i++) {
+          if ($i == "!") neg = 1
           if ($i == "-j" || $i == "--jump") tgt = $(i + 1)
+          if ($i == "-p" || $i == "--protocol") proto = tolower($(i + 1))
           if ($i == "--dport" || $i == "--dports" || $i == "--destination-port" || $i == "--destination-ports")
             if (inlist($(i + 1), port)) hit = 1
         }
+        if (!neg && (proto in other)) next
         if (hit && (tgt == "DROP" || tgt == "REJECT")) { bad = 1; exit }
       }
       END { exit bad }' "${around[@]}"; then
     return 1
   fi
-  awk -v chain="$2-user-input" -v lacc="$2-user-limit-accept" -v lim="$2-user-limit" -v port="$3" '
+  awk -v chain="$2-user-input" -v lacc="$2-user-limit-accept" -v lim="$2-user-limit" -v port="$3" \
+      -v nottcp="$RR_UFW_NOT_TCP" '
     function inlist(s, p,   n, a, i, r) {
       n = split(s, a, ",")
       for (i = 1; i <= n; i++) {
@@ -2998,41 +3012,52 @@ rr_ufw_allows() {
       }
       return 0
     }
-    $1 == "-A" && $2 == chain {
+    # verdict(): "allow", "block" or "" (decides nothing) for the rule in $0.
+    function verdict(   i, tgt, neg, proto, hit, plain) {
       tgt = ""; neg = 0; proto = ""; hit = -1; plain = 1
       for (i = 3; i <= NF; i++) {
         if ($i == "!") { neg = 1; plain = 0; continue }
-        if ($i == "-j" || $i == "--jump") { tgt = $(i + 1); i++; continue }
-        if ($i == "-p" || $i == "--protocol") { proto = $(i + 1); i++; continue }
+        if ($i == "-j" || $i == "--jump" || $i == "-g" || $i == "--goto") { tgt = $(i + 1); i++; continue }
+        if ($i == "-p" || $i == "--protocol") { proto = tolower($(i + 1)); i++; continue }
         if ($i == "-m" || $i == "--match") {
-          if ($(i + 1) != "tcp" && $(i + 1) != "multiport") plain = 0
+          if ($(i + 1) != "tcp" && $(i + 1) != "multiport" && $(i + 1) != "comment") plain = 0
           i++; continue
         }
+        if ($i == "--comment") { i++; continue }
         if ($i == "--dport" || $i == "--dports" || $i == "--destination-port" || $i == "--destination-ports") {
           hit = inlist($(i + 1), port) ? 1 : (hit == 1 ? 1 : 0)
           i++; continue
         }
         plain = 0
       }
-      if (!neg && hit == 0) next
-      if (!neg && proto != "" && proto != "tcp" && proto != "all") next
-      if (tgt == "ACCEPT" || tgt == lacc) {
-        if (plain && hit == 1) { found = 1; exit }
-        next
-      }
-      if (tgt == "" || tgt == lim) next
-      exit
+      if (!neg && hit == 0) return ""
+      if (!neg && (proto in other)) return ""
+      if (tgt == "ACCEPT" || tgt == lacc) return (plain && hit == 1) ? "allow" : ""
+      if (tgt == "" || tgt == lim) return ""
+      return "block"
     }
-    END { exit !found }' "$f"
+    BEGIN { n = split(nottcp, a, " "); for (i = 1; i <= n; i++) other[a[i]] = 1 }
+    ($1 == "-I" || $1 == "--insert") && $2 == chain {
+      if (verdict() == "block") inserted_block = 1
+      next
+    }
+    ($1 == "-A" || $1 == "--append") && $2 == chain {
+      if (inserted_block || decided) next
+      v = verdict()
+      if (v != "") decided = v
+    }
+    END { exit !(!inserted_block && decided == "allow") }' "$f"
 }
 
 # rr_ufw_gate: 0 when the host's restored ufw rules admit every ssh port
 # (rr_ssh_ports) by rr_ufw_allows, in user.rules and, unless IPV6=no, in
 # user6.rules. Otherwise prints the warning lines and returns 1; ports that
-# cannot be determined fail it.
+# cannot be determined fail it. RR_UFW_FAIL says why it failed: "ports" (not
+# determined) or "rules" (not admitted).
 rr_ufw_gate() {
   local out p
   local -a ports=() bad=() bad6=()
+  RR_UFW_FAIL=ports
   if ! out="$(rr_ssh_ports)"; then
     echo "  warn: could not tell which ports sshd uses (listening now: ss -Hltnp; configured:"
     echo "        sshd -T); ufw not restarted, as its rules may not admit them"
@@ -3044,9 +3069,10 @@ rr_ufw_gate() {
     if rr_ufw_v6 && ! rr_ufw_allows user6.rules ufw6 "$p"; then bad6+=("$p"); fi
   done
   if [[ ${#bad[@]} -eq 0 && ${#bad6[@]} -eq 0 ]]; then
-    RR_SVC_PORTS="${ports[*]}"
+    RR_SVC_PORTS="${ports[*]}" RR_UFW_FAIL=""
     return 0
   fi
+  RR_UFW_FAIL=rules
   if [[ ${#bad[@]} -gt 0 ]]; then echo "  warn: ufw rules do not allow ssh port ${bad[*]}"; fi
   if [[ ${#bad6[@]} -gt 0 ]]; then echo "  warn: ufw IPv6 rules do not allow ssh port ${bad6[*]}"; fi
   echo "        ufw not restarted. Allow each port in /etc/ufw/user.rules (and"
@@ -3057,10 +3083,19 @@ rr_ufw_gate() {
   return 1
 }
 
+# rr_ssh_fw_why: the warning when rr_ssh_fw_ok refuses ssh, by RR_UFW_FAIL.
+rr_ssh_fw_why() {
+  if [[ "$RR_UFW_FAIL" == ports ]]; then
+    echo "  warn: ssh left as it is: ufw is active and the ssh ports could not be determined (above)"
+  else
+    echo "  warn: ssh left as it is: ufw is active and its restored rules do not admit every ssh port"
+  fi
+}
+
 # rr_ssh_fw_ok: 0 when (re)starting ssh cannot put it behind a firewall that
 # drops it: the restored ufw rules pass rr_ufw_gate, or ufw is not installed
 # or not active (and then, its gate having failed, this phase does not start
-# it either).
+# it either). Sets RR_UFW_FAIL, through rr_ufw_gate.
 rr_ssh_fw_ok() {
   if rr_ufw_gate > /dev/null; then return 0; fi
   if ! systemctl cat ufw > /dev/null 2>&1; then return 0; fi
@@ -3139,8 +3174,8 @@ rr_services_preview() {
         continue
       fi
       if ! rr_ssh_fw_ok; then
-        echo "  warn: ssh left as it is: ufw is active and its restored rules do not admit"
-        echo "        every ssh port (above): sshd could come up where the firewall drops it."
+        rr_ssh_fw_why
+        echo "        sshd could come up where the firewall drops it."
         sshbad=1
         continue
       fi
@@ -3185,7 +3220,7 @@ rr_services_steps() {
       return 0
     fi
     if ! rr_ssh_fw_ok; then
-      echo "  warn: ssh left as it is: ufw is active and its rules no longer admit every ssh port"
+      rr_ssh_fw_why
       RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ssh not restarted"
       return 0
     fi
