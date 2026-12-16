@@ -31,10 +31,11 @@
 # script never passes it. --client-addr is the address the operator's ssh
 # session comes from (restore-host-backup.sh passes the first word of
 # SSH_CONNECTION, expanded by the remote shell before sudo, which drops that
-# variable); the services phase evaluates the restored sshd configuration for
-# a login from there before it restarts ssh. Empty means unknown: ssh is then
-# not restarted. The file is sourceable: rr_main runs only when it is
-# executed.
+# variable); the etc phase evaluates the restored sshd configuration for a
+# login from there once it is written (and puts /etc/ssh back if it fails),
+# and the services phase again before it restarts ssh. Empty means unknown:
+# etc then keeps /etc/ssh as it was, and ssh is not restarted. The file is
+# sourceable: rr_main runs only when it is executed.
 #
 # Engine contract for phases (see rr_run_phase): a phase rr_phase_<name> that
 # restores files from the staging tree calls `rr_run_phase <name>`, which uses
@@ -491,15 +492,22 @@ rr_log_created() {
     print((substr($f, 1, 1) eq "d" ? "d" : "f"), $n, "\0");' -- "$1"
 }
 
-# rr_rollback <phase>: undo the phase: delete what it created, put back what
-# it overwrote, then restore the attributes it changed.
+# rr_under <path> <prefix>: 0 when <prefix> is empty, or <path> is <prefix>
+# or lies under it (ROOT-relative names, no trailing slash).
+rr_under() { [[ -z "$2" || "$1" == "$2" || "$1" == "$2"/* ]]; }
+
+# rr_rollback <phase> [<prefix>]: undo the phase: delete what it created, put
+# back what it overwrote, then restore the attributes it changed. With
+# <prefix> (ROOT-relative, e.g. etc/ssh), only that path and what lies under
+# it are undone, from the same records; the rest of the phase stays.
 rr_rollback() {
-  local phase=$1 base="${ROOT%/}" log="$PRE_DIR/$phase.log" bak="$PRE_DIR/$phase"
+  local phase=$1 only=${2:-} base="${ROOT%/}" log="$PRE_DIR/$phase.log" bak="$PRE_DIR/$phase"
   local meta="$PRE_DIR/$phase.meta" rec p t i m u g mtime rc=0
   local -a files=() dirs=() mp=() mm=() mu=() mg=() mt=()
 
   if [[ -f "$log" ]]; then
     while IFS= read -r -d '' rec; do
+      rr_under "${rec:1}" "$only" || continue
       if [[ "${rec:0:1}" == d ]]; then dirs+=("${rec:1}"); else files+=("${rec:1}"); fi
     done < <(rr_log_created "$log")
   fi
@@ -515,6 +523,7 @@ rr_rollback() {
 
   if [[ -d "$bak" ]]; then
     while IFS= read -r -d '' p; do
+      rr_under "$p" "$only" || continue
       t="$base/$p"
       if [[ -L "$t" || ( -e "$t" && ! -d "$t" ) ]]; then rm -f -- "$t" || rc=1; fi
       if [[ -d "$t" ]]; then
@@ -529,6 +538,7 @@ rr_rollback() {
   if [[ -f "$meta" ]]; then
     while IFS= read -r -d '' p && IFS= read -r -d '' m && IFS= read -r -d '' u \
           && IFS= read -r -d '' g && IFS= read -r -d '' mtime; do
+      rr_under "$p" "$only" || continue
       mp+=("$p"); mm+=("$m"); mu+=("$u"); mg+=("$g"); mt+=("$mtime")
     done < "$meta"
     # Newest snapshot first, so the oldest (the true original) wins.
@@ -2072,6 +2082,7 @@ RR_ETC_UNITS=()      # units this run's after step enabled (for rr_etc_rolledbac
                      # services recomputes its own list, as it may run later)
 RR_ETC_RELOADED=0    # the after step ran daemon-reload
 RR_ETC_DOCKER=0      # the after step restarted docker
+RR_ETC_SSH_REFUSED=()  # etc/ssh paths this run wrote, then put back (rr_etc_apply)
 
 # rr_etc_candidates: NUL list of every staged path the allowlist covers.
 # Directory entries must be real directories in the archive (a symlink there
@@ -2321,6 +2332,41 @@ rr_etc_precheck() {
   return $ok
 }
 
+# rr_etc_apply: the services phase's ssh gate, on the sshd configuration as
+# this run wrote it. sshd reads /etc/ssh again at its next start, and that
+# can come before the services phase gates it: a reboot (apt may have pulled
+# in a kernel), or a package upgrade restarting ssh. So when this run's log
+# shows anything written under etc/ssh, rr_ssh_gate runs here on the files
+# now on disk (sshd -T reads them, a drop-in only this host has included):
+# every ListenAddress is one of this host's, and the operator could still log
+# in from the client address (rr_ssh_access; without --client-addr that
+# cannot be checked, which counts as a refusal). If it refuses, this run's
+# etc/ssh paths are put back as they were before the phase (rr_rollback etc
+# etc/ssh: this run's records only), listed as refused, and the phase ends
+# incomplete; the rest of etc stays. A failing `sshd -t` is left to
+# rr_etc_check, which rolls the whole phase back, as before. Status 1 only
+# when the put-back itself fails: the engine then rolls everything back.
+rr_etc_apply() {
+  local why p
+  RR_ETC_SSH_REFUSED=()
+  grep -q -E '^\S+ etc/ssh(/|$)' "$PRE_DIR/etc.log" 2> /dev/null || return 0
+  sshd -t > /dev/null 2>&1 || return 0
+  if why="$(rr_ssh_gate)"; then return 0; fi
+  mapfile -t RR_ETC_SSH_REFUSED < <(sed -n -E 's#^\S+ (etc/ssh(/.*)?)$#\1#p' "$PRE_DIR/etc.log" | LC_ALL=C sort -u)
+  echo "etc: the restored ssh configuration fails the ssh gate the services phase applies: $why."
+  echo "     A reboot or an ssh restart would start sshd on it, so this run's /etc/ssh files are"
+  echo "     put back as they were before this phase; the rest of /etc stays restored."
+  if ! rr_rollback etc etc/ssh; then
+    echo "etc: could NOT put /etc/ssh back as it was; rolling the whole phase back" >&2
+    return 1
+  fi
+  for p in "${RR_ETC_SSH_REFUSED[@]}"; do
+    echo "  refused: $p (put back; review by hand)"
+  done
+  RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }ssh config not restored: $why"
+  return 0
+}
+
 # rr_etc_check: the live configuration as the host now has it.
 rr_etc_check() {
   local ok=0
@@ -2379,7 +2425,9 @@ rr_etc_log_new() {
 # rr_etc_after: reload systemd if units were restored, enable the restored
 # units the archive had a *.wants/ link for, restart docker if daemon.json
 # changed and docker is running, then tell the operator about SSH (the login
-# check itself comes when services restarts sshd: rr_services_hold).
+# check itself comes when services restarts sshd: rr_services_hold): when
+# /etc/ssh stays restored, not to reboot or restart ssh before services;
+# when rr_etc_apply put it back, that it is left for review.
 # "Changed" and "written" are read from the apply log, not the preview. A
 # failure makes the engine roll
 # the phase back (the links enable created are logged, so they go too).
@@ -2437,9 +2485,18 @@ rr_etc_after() {
     fi
   fi
 
-  if grep -q -E '^\S+ etc/ssh/' "$log" 2> /dev/null; then
+  # After a put-back (rr_etc_apply) /etc/ssh is as it was: nothing to say
+  # about a restart or the host keys, only that it is left for review.
+  if [[ ${#RR_ETC_SSH_REFUSED[@]} -gt 0 ]]; then
+    echo "etc: /etc/ssh is as it was before this phase (the restored configuration failed the"
+    echo "     ssh gate, above). Review those files by hand: once what the gate names is settled"
+    echo "     (this host's addresses, your access), run etc again."
+  elif grep -q -E '^\S+ etc/ssh/' "$log" 2> /dev/null; then
     echo "etc: files under /etc/ssh changed (sshd -t passed). sshd is not restarted here:"
     echo "     the services phase restarts sshd, then waits until you have logged in anew."
+    echo "etc: do NOT reboot or restart ssh until the services phase has run: sshd would start"
+    echo "     on the restored configuration with no one waiting to prove a new login, and"
+    echo "     nothing to put it back if that login fails."
     if grep -q -E '^>f\S* etc/ssh/ssh_host_' "$log" 2> /dev/null; then
       echo "etc: the old SSH host keys are back, so the known_hosts entry your"
       echo "     workstation accepted for the fresh box no longer matches. Run this on"

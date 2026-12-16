@@ -265,9 +265,13 @@ case_main() {
   # the ufw gate fails closed: the archive's ufw config is refused, the
   # container's own stays, and the phase is incomplete (the real-root proof
   # of the refusal path; the pass path is unit-tested).
+  # The run comes as alice (SUDO_USER) from a client address (built at run
+  # time), so the real sshd -T -C behind the etc phase's ssh gate admits her
+  # (her keys are in place above) and /etc/ssh stays restored.
   m="$(sum_of /etc/fstab) $(sum_of /etc/passwd) $(sum_of /etc/group)"
   ufw0="$(manifest /etc/ufw)"
-  rr "yes\n" "$ARC" etc
+  SUDO_USER=alice rr "yes\n" --client-addr "$(printf '2001:db8::%d' 7)" "$ARC" etc
+  t_nogrep '^  refused: etc/ssh/' "$OUT" "etc: the real ssh gate admits the restored configuration"
   t_rc 0 "etc: exit 0"
   t_grep '^etc: check ok$' "$OUT" "etc: the real post-write checks pass"
   t_grep '^etc: incomplete: ufw config not restored' "$OUT" "etc: incomplete, the ufw config refused (no sshd port to admit)"

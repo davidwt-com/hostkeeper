@@ -269,6 +269,14 @@ Phases, in this order:
      the staged `sshd_config` passes `sshd -t -f`. A failure refuses the
      phase before any write.
    - After writing: `sshd -t` and `visudo -c` pass, or the phase rolls back.
+   - After writing, when anything under `ssh/` changed: the `services`
+     phase's ssh gate runs on the configuration as written (every
+     `ListenAddress` is one of this host's, and the operator could still
+     log in from `--client-addr`). A reboot or a package upgrade could
+     restart sshd on it before `services` runs. If the gate refuses, or
+     `--client-addr` is missing, this run's `ssh/` paths are put back as
+     they were before the phase and listed as refused, and the phase is
+     `incomplete`; the rest stays restored.
    - Restored unpackaged systemd units: `systemctl daemon-reload`, and the
      ones that had a `*.wants/` link in the archive are enabled.
    - If `docker/daemon.json` changed, docker is restarted here, so the
@@ -353,6 +361,10 @@ anything there by hand.
 **SSH safety.** After `etc` writes anything under `ssh/`:
 
 - `sshd -t` must pass before `services` restarts sshd.
+- The `etc` phase runs the ssh gate on the written configuration and puts
+  `ssh/` back when it refuses (see `etc` above). When `ssh/` stays
+  restored, it tells the operator not to reboot or restart ssh until
+  `services` has run.
 - The runner tells the operator to open a **second** session and test it
   before closing the current one.
 - Restoring the old host keys means the `known_hosts` entry the operator

@@ -30,6 +30,11 @@
 #                         .ssh/authorized_keys2)
 #   STUB_SSHD_EXTRA       file whose lines `sshd -T` also prints (e.g.
 #                         "allowgroups sshlogin")
+#   STUB_SSHD_FROM_FILES  when set, `sshd -T` also prints the ListenAddress,
+#                         AllowUsers, DenyUsers, AllowGroups and DenyGroups
+#                         lines of $ROOT/etc/ssh/sshd_config and
+#                         sshd_config.d/*.conf, keyword lowercased, as sshd
+#                         reads them from disk (no Match, no Include logic)
 #   STUB_SSHD_MATCH_ADDR  with STUB_SSHD_MATCH_FILE: `sshd -T -C <spec>` whose
 #                         spec holds addr=<this> also prints that file's lines
 #                         (what a Match Address block gives that client)
@@ -211,6 +216,11 @@ case "$name" in
         echo "pubkeyauthentication ${STUB_SSHD_PUBKEY:-yes}"
         echo "authorizedkeysfile ${STUB_SSHD_AKF:-.ssh/authorized_keys .ssh/authorized_keys2}"
         if [[ -n "${STUB_SSHD_EXTRA:-}" && -f "$STUB_SSHD_EXTRA" ]]; then cat "$STUB_SSHD_EXTRA"; fi
+        if [[ -n "${STUB_SSHD_FROM_FILES:-}" && -n "${ROOT:-}" ]]; then
+          cat "${ROOT%/}/etc/ssh/sshd_config" "${ROOT%/}"/etc/ssh/sshd_config.d/*.conf 2> /dev/null \
+            | awk 'tolower($1) ~ /^(listenaddress|allowusers|denyusers|allowgroups|denygroups)$/ {
+                     $1 = tolower($1); print }'
+        fi
         if [[ -n "${STUB_SSHD_MATCH_ADDR:-}" && -f "${STUB_SSHD_MATCH_FILE:-}" \
               && ",$*," == *",addr=$STUB_SSHD_MATCH_ADDR,"* ]]; then
           cat "$STUB_SSHD_MATCH_FILE"

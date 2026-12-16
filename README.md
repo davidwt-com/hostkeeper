@@ -153,13 +153,17 @@ For a host that was rebuilt, moved, or lost its disk. It restores from a
    count), and needs key login on, your user and groups admitted by
    `AllowUsers`/`AllowGroups`/`DenyUsers`/`DenyGroups`, and a key in the
    keys file it resolves for you. Anything it cannot evaluate leaves ssh
-   alone and the phase `incomplete`. The etc phase likewise leaves the
-   archive's ufw config out when its rules would not admit every ssh port,
-   since a reboot would load them. After `services` restarts ssh or ufw it
-   waits: open a **new** login from another terminal with its own
-   connection, `ssh -o ControlMaster=no -o ControlPath=none <your
-   SSH_ALIAS>` (not `./connect.sh` or `./check.sh`, which reuse the
-   restore session's connection and prove nothing), then type `ok`.
+   alone and the phase `incomplete`. A reboot or an ssh restart would load
+   what `etc` writes before `services` checks it, so `etc` runs the same
+   ssh check on the configuration it wrote, and puts `/etc/ssh` back (the
+   phase `incomplete`) when it fails; when it passes, do not reboot or
+   restart ssh until `services` has run. The etc phase likewise leaves the
+   archive's ufw config out when its rules would not admit every ssh port.
+   After `services` restarts ssh or ufw it waits: open a **new** login
+   from another terminal with its own connection, `ssh -o
+   ControlMaster=no -o ControlPath=none <your SSH_ALIAS>` (not
+   `./connect.sh` or `./check.sh`, which reuse the restore session's
+   connection and prove nothing), then type `ok`.
    Anything else, or a dropped session, puts `/etc/ssh` back as it was
    before the restore and restarts sshd on it; if ufw was restarted too,
    the runner prints how to turn it off from the provider's console.

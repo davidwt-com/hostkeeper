@@ -25,6 +25,14 @@ ALL="$T_TMP/all-output.txt"   # every run's stdout+stderr, for the leak check
 STEM="${FX_NAME%.tar.gz}"
 N=0
 
+# Every run comes as the operator, alice (SUDO_USER), from CLIENT
+# (--client-addr; built at run time, no literal here): the etc phase runs the
+# ssh gate's access check on a restored sshd configuration, as services does.
+# new_env gives the host her account; fx_root puts her login keys in place.
+CLIENT="$(printf '2001:db8::%d' 7)"
+export SUDO_USER=alice
+RR_ARGS=(--client-addr "$CLIENT")
+
 # new_env <name> [fx_root flags]: fresh target root R and backup root B.
 new_env() {
   local name=$1; shift
@@ -32,6 +40,7 @@ new_env() {
   R="$E/root"
   B="$E/broot"
   fx_root "$R" --etc "$@"
+  printf 'alice:x:1000:1000::/home/alice:/bin/bash\n' >> "$R/etc/passwd"
 }
 
 # rr <answers> <runner args...>: run the runner as (fake) root with a fresh
@@ -49,7 +58,7 @@ rr() {
   if [[ -f "$frs" ]]; then fri=(-i "$frs"); fi
   printf '%b' "$answers" \
     | ROOT="$R" PATH="$BIN:$PATH" fakeroot "${fri[@]}" -s "$frs" -- \
-        bash "$RUNNER" --root "$R" --backup-root "$B" "$@" > "$OUT" 2>&1
+        bash "$RUNNER" --root "$R" --backup-root "$B" ${RR_ARGS[@]+"${RR_ARGS[@]}"} "$@" > "$OUT" 2>&1
   RC=$?
   cat "$OUT" >> "$ALL"
 }
@@ -177,6 +186,11 @@ t_file "$R/etc/docker/daemon.json" "docker: daemon.json restored"
 
 t_nogrep 'open a second session' "$OUT" "ssh: no login reminder at etc time (sshd is not restarted here)"
 t_grep 'services phase restarts sshd' "$OUT" "ssh: says the login check comes with the services phase"
+t_grep '^etc: do NOT reboot or restart ssh until the services phase has run' "$OUT" \
+  "ssh: says not to reboot or restart ssh before services"
+t_grep "^sshd -T -C user=alice,host=$CLIENT,addr=$CLIENT\$" "$CALLS" \
+  "ssh: the gate evaluates the written configuration for her login"
+t_nogrep 'refused: etc/ssh' "$OUT" "ssh: a configuration that passes the gate is not refused"
 t_grep '^ *ssh-keygen -R <host>$' "$OUT" "ssh: known_hosts instruction printed"
 t_nogrep '^ssh-keygen' "$CALLS" "ssh: ssh-keygen never run"
 
@@ -256,6 +270,67 @@ ARC="$(fx_archive "$E/a" --etc)"
 STUB_SS_FAIL=1 rr "yes\n" "$ARC" etc
 t_grep 'could not tell which ports sshd uses' "$OUT" "ufw gate, ports unknown: says so"
 t_nofile "$R/etc/ufw" "ufw gate, ports unknown: nothing written under etc/ufw"
+
+# --- ssh: the configuration as written must pass the services phase's gate --------
+#
+# A reboot, or a package upgrade restarting ssh, before services would start
+# sshd on it with no gate and no hold. So etc runs the same gate on the files
+# as written (sshd -T reads them), and when it refuses puts this run's
+# etc/ssh paths back, lists them, and ends incomplete; the rest stays.
+
+LADDR="$(printf '2001:db8::%d' 5)"
+# ssh_overlay <line>: an archive whose sshd_config also holds <line>.
+ssh_overlay() {
+  mkdir -p "$E/ov/etc/ssh"
+  _fx_file "$E/ov/etc/ssh/sshd_config" 644 "$1
+Include /etc/ssh/sshd_config.d/*.conf # archive"
+  ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
+}
+# ssh_refused <label>: etc/ssh as before the phase, the rest restored, incomplete.
+ssh_refused() {
+  t_eq "$RC" "0" "$1: exit 0 (the rest applied)"
+  t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "$1: etc/ssh as it was before the phase"
+  t_grep '^  refused: etc/ssh/sshd_config \(' "$OUT" "$1: sshd_config listed as refused"
+  t_grep '^  refused: etc/ssh/ssh_host_ed25519_key \(' "$OUT" "$1: the host key listed as refused"
+  t_grep '^etc: incomplete: .*ssh config not restored' "$OUT" "$1: incomplete, naming ssh"
+  t_grep 'enabled' "$R/etc/fail2ban/jail.local" "$1: other etc paths restored (fail2ban)"
+  t_file "$R/etc/sudoers.d/90-test" "$1: other etc paths restored (sudoers.d)"
+  t_grep '^etc: check ok' "$OUT" "$1: the check passed"
+  t_nogrep 'do NOT reboot' "$OUT" "$1: no reboot warning (ssh is as it was)"
+  t_nogrep 'old SSH host keys are back' "$OUT" "$1: no host-key line (the fresh keys stay)"
+  t_nogrep "$FX_SENTINEL" "$OUT" "$1: no file contents"
+}
+
+# A ListenAddress this host does not have (the old host's address).
+new_env ssh-listen
+ssh0="$(tree_state "$R/etc/ssh")"
+ssh_overlay "ListenAddress $LADDR"
+STUB_SSHD_FROM_FILES=1 rr "yes\n" "$ARC" etc
+ssh_refused "ssh gate, ListenAddress not local"
+t_grep "ListenAddress $LADDR is not an address of this host" "$OUT" "ssh gate, ListenAddress not local: says why"
+# Once the host has that address, the same archive restores.
+STUB_SSHD_FROM_FILES=1 STUB_IP_ADDRS="$LADDR" rr "yes\n" "$B/host/$FX_NAME" etc
+t_grep "ListenAddress $LADDR" "$R/etc/ssh/sshd_config" "ssh gate, address now local: sshd_config restored"
+t_nogrep 'refused: etc/ssh' "$OUT" "ssh gate, address now local: nothing refused"
+t_grep '^etc: do NOT reboot or restart ssh' "$OUT" "ssh gate, address now local: the reboot warning"
+
+# AllowUsers without the operator.
+new_env ssh-allowusers
+ssh0="$(tree_state "$R/etc/ssh")"
+ssh_overlay "AllowUsers bob"
+STUB_SSHD_FROM_FILES=1 rr "yes\n" "$ARC" etc
+ssh_refused "ssh gate, AllowUsers without her"
+t_grep 'allowusers does not admit alice' "$OUT" "ssh gate, AllowUsers without her: says why"
+
+# No --client-addr: the access check cannot run, so it fails closed.
+new_env ssh-noaddr
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+RR_ARGS=()
+rr "yes\n" "$ARC" etc
+RR_ARGS=(--client-addr "$CLIENT")
+ssh_refused "ssh gate, no client address"
+t_grep 'no client address' "$OUT" "ssh gate, no client address: says why"
 
 # --- dpkg cannot answer: refuse before any write ------------------------------------
 
