@@ -1053,7 +1053,7 @@ rr_home_drop_refused() {
     print "$_\0" unless m{^(home/[^/]+)} && $r{$1};' -- "${RR_HOME_REFUSED[@]}"
 }
 
-# A failed refusal pass must fail the list hook (exit 2, nothing written):
+# A failed refusal pass must fail the list hook (exit 1, nothing written):
 # otherwise nothing would be refused and every staged home restored.
 rr_home_list() {
   rr_home_refusals || return 1
