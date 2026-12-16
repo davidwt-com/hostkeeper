@@ -900,46 +900,62 @@ rr_sbin_check() {
 }
 rr_phase_sbin() { rr_run_phase sbin; }
 
-# Homes whose account is not on this host. Extraction keeps an archived
-# owner's NAME when this host has that account, and otherwise the archived
-# UID, which here may belong to someone else (an account the accounts phase
-# refused because its UID is taken). So a staged home/<x> is restored only
-# when its owner is known to be a human account on this host:
-#   - the owner is the archived account whose home is /home/<x>, else the
-#     owner name the archive recorded for the directory (RR_MEMBERS);
-#   - a name: restored only if this host has that account with a UID in
-#     RR_ACC_UID_MIN..RR_ACC_UID_MAX;
-#   - only a number recorded: restored only if it is outside that range
-#     (root- or system-owned: the same number on every host);
-#   - nothing known: refused.
-# A refused home is left out entirely (its files and its key merge), listed,
-# and makes the phase "incomplete".
+# Homes whose owner is not on this host. Extraction (tar as root) gives each
+# entry the owner and group NAMES its header records when this host has them,
+# and otherwise the header's numeric UID/GID, which here may belong to someone
+# else (an account the accounts phase refused because its UID is taken). So
+# the decision keys on what tar uses, the header of home/<x>/:
+#   - owner: fine if the header's owner name exists on this host (tar maps by
+#     name: root-owned lost+found passes), or if the numeric UID is 0;
+#   - group: the same, with the group name and the numeric GID;
+#   - in addition, an archived human account (UID in RR_ACC_UID_MIN..MAX)
+#     whose home is /home/<x> must be on this host with a human UID (the
+#     accounts phase refuses or has not yet created it otherwise);
+#   - no header found for it: refused.
+# A refused home is left out entirely (its files and its key merge), listed
+# with its reason, and makes the phase "incomplete".
 RR_HOME_REFUSED=()
+RR_HOME_WHY=()
 
-# rr_home_refusals: sets RR_HOME_REFUSED (and RR_INCOMPLETE). Prints nothing:
-# it runs inside the list hook, whose stdout is the list.
+# rr_home_refusals: sets RR_HOME_REFUSED, RR_HOME_WHY (and RR_INCOMPLETE).
+# Header names come from the setup listing (RR_MEMBERS "o" lines); the
+# numeric ids need a second, --numeric-owner, listing, since tar -tv prints
+# one or the other. Prints nothing: it runs inside the list hook, whose
+# stdout is the list.
 rr_home_refusals() {
-  local h own rec u
-  RR_HOME_REFUSED=()
+  local h hn hi un gn ui gi claim cu nums why
+  RR_HOME_REFUSED=() RR_HOME_WHY=()
   [[ -d "$STAGE/home" && ! -L "$STAGE/home" ]] || return 0
   rr_accounts_host
+  nums="$(
+    set -o pipefail
+    LC_ALL=C tar -tvzf "$ARCHIVE" --numeric-owner 2> /dev/null \
+      | awk 'NF == 6 && substr($1, 1, 1) == "d" && $6 ~ /^home\/[^\/]+\/$/ { print $6 " " $2 }'
+  )" || return 1
   while IFS= read -r -d '' h; do
-    own=""
+    why=""
+    hn="$(printf '%s\n' "$RR_MEMBERS" | RR_H="$h/" awk '$1 == "o" && $2 == ENVIRON["RR_H"] { print $3; exit }')"
+    hi="$(printf '%s\n' "$nums" | RR_H="$h/" awk '$1 == ENVIRON["RR_H"] { print $2; exit }')"
+    un="${hn%%/*}" gn="${hn#*/}" ui="${hi%%/*}" gi="${hi#*/}"
+    claim=""
     if [[ -f "$STAGE/etc/passwd" && ! -L "$STAGE/etc/passwd" ]]; then
-      own="$(RR_H="/$h" awk -F: '$6 == ENVIRON["RR_H"] || $6 == ENVIRON["RR_H"] "/" { print $1; exit }' \
-               "$STAGE/etc/passwd")"
+      claim="$(RR_H="/$h" awk -F: -v lo="$RR_ACC_UID_MIN" -v hi="$RR_ACC_UID_MAX" '
+                 ($6 == ENVIRON["RR_H"] || $6 == ENVIRON["RR_H"] "/") && $3 ~ /^[0-9]+$/ \
+                   && $3 + 0 >= lo && $3 + 0 <= hi { print $1; exit }' "$STAGE/etc/passwd")"
     fi
-    if [[ -z "$own" ]]; then
-      rec="$(printf '%s\n' "$RR_MEMBERS" | RR_H="$h/" awk '$1 == "o" && $2 == ENVIRON["RR_H"] { print $3; exit }')"
-      own="${rec%%/*}"
+    cu=""
+    if [[ -n "$claim" ]]; then cu="${RR_HU[$claim]:-}"; fi
+    if [[ -z "$hn" || -z "$hi" || "$hn" != */* || "$hi" != */* ]]; then
+      why="its owner is not recorded in the archive"
+    elif [[ -n "$claim" ]] && ! { [[ "$cu" =~ $RR_ACC_NUM_RE ]] \
+           && (( cu >= RR_ACC_UID_MIN && cu <= RR_ACC_UID_MAX )); }; then
+      why="its account is not on this host"
+    elif ! { [[ ! "$un" =~ ^[0-9]*$ && -n "${RR_HU[$un]:-}" ]] || [[ "$ui" == 0 ]]; }; then
+      why="its account is not on this host"
+    elif ! { [[ ! "$gn" =~ ^[0-9]*$ && -n "${RR_HG[$gn]:-}" ]] || [[ "$gi" == 0 ]]; }; then
+      why="its group is not on this host"
     fi
-    if [[ "$own" =~ ^[0-9]{1,10}$ ]]; then
-      if (( 10#$own < RR_ACC_UID_MIN || 10#$own > RR_ACC_UID_MAX )); then continue; fi
-    elif [[ -n "$own" ]]; then
-      u="${RR_HU[$own]:-}"
-      if [[ "$u" =~ $RR_ACC_NUM_RE ]] && (( u >= RR_ACC_UID_MIN && u <= RR_ACC_UID_MAX )); then continue; fi
-    fi
-    RR_HOME_REFUSED+=("$h")
+    if [[ -n "$why" ]]; then RR_HOME_REFUSED+=("$h") RR_HOME_WHY+=("$why"); fi
   done < <(cd "$STAGE" && find home -mindepth 1 -maxdepth 1 -type d -print0 | sort -z)
   if (( ${#RR_HOME_REFUSED[@]} > 0 )); then
     RR_INCOMPLETE="${#RR_HOME_REFUSED[@]} home(s) not restored"
@@ -961,9 +977,9 @@ rr_home_list() {
   rr_account_list home | rr_home_drop_refused
 }
 rr_home_preview() {
-  local h
-  for h in "${RR_HOME_REFUSED[@]}"; do
-    echo "  refused: $(rr_log_name "$h"): its account is not on this host; nothing under it restored"
+  local i
+  for (( i = 0; i < ${#RR_HOME_REFUSED[@]}; i++ )); do
+    echo "  refused: $(rr_log_name "${RR_HOME_REFUSED[i]}"): ${RR_HOME_WHY[i]}; nothing under it restored"
   done
   rr_merge_keys home preview
 }

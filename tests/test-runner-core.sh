@@ -401,8 +401,11 @@ signal_test HUP 129
 # accounts refuses dave (his UID 1003 is zed's here), so home must not hand
 # /home/dave, staged with UID 1003, to zed: refused, nothing under it written,
 # no key merge. bob and carol, created by accounts in the same run, are fine.
+# Owner names recorded in the headers, as host-backup's tar records them.
 new_env homeacct --accounts
-ARC="$(fx_archive "$E/a" --accounts)"
+ARC="$(fx_archive "$E/a" --accounts --home-owner alice alice:1000 alice:1000 \
+         --home-owner bob bob:1001 bob:1001 --home-owner carol carol:1002 carol:1002 \
+         --home-owner dave dave:1003 dave:1003)"
 rr "yes\nyes\n" "$ARC" accounts home
 t_eq "$RC" "0" "homeacct: exit 0"
 t_grep '^  refused: home/dave: its account is not on this host' "$OUT" "homeacct: dave's home refused"
@@ -419,6 +422,32 @@ ARC="$(fx_archive "$E/a" --accounts)"
 rr "no\n" "$ARC" home
 t_grep '^  refused: home/bob: its account is not on this host' "$OUT" "homeonly: a home whose account is missing is refused"
 t_nogrep 'refused: home/alice' "$OUT" "homeonly: an existing human account's home is not"
+
+# The decision follows the header tar uses, not the archived account files:
+# those give /home/alice to alice (on this host), but the directory's header
+# names dave, who is not here: tar would hand it to UID 1003, zed's here.
+new_env hdrowner --accounts
+ARC="$(fx_archive "$E/a" --accounts --home-owner alice dave:1003 dave:1003)"
+rr "yes\n" "$ARC" home
+t_grep '^  refused: home/alice: its account is not on this host' "$OUT" "hdrowner: header owner absent here: refused"
+t_grep 'notes v1' "$R/home/alice/notes.txt" "hdrowner: nothing under it written"
+t_nogrep 'home/alice/' "$OUT" "hdrowner: no path under it previewed"
+
+# A header group name absent on this host, with a non-zero GID: refused too.
+new_env hdrgroup --accounts
+ARC="$(fx_archive "$E/a" --accounts --home-owner alice alice:1000 media:1500)"
+rr "no\n" "$ARC" home
+t_grep '^  refused: home/alice: its group is not on this host' "$OUT" "hdrgroup: header group absent here: refused"
+
+# root-owned lost+found, recorded by name: tar maps root by name, so it is
+# restored, and with nothing else refused the phase is done.
+new_env lostfound --accounts
+ARC="$(fx_archive "$E/a" --home-owner lost+found root:0 root:0)"
+rr "yes\n" "$ARC" home
+t_eq "$RC" "0" "lostfound: exit 0"
+t_nogrep 'refused' "$OUT" "lostfound: nothing refused"
+t_file "$R/home/lost+found/lost+found.txt" "lostfound: restored"
+t_grep '^home: done' "$OUT" "lostfound: phase done"
 
 # --- no content leaks -------------------------------------------------------
 

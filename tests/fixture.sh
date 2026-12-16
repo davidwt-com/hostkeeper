@@ -39,6 +39,14 @@
 #                               after --etc, whose passwd it replaces
 #         --accounts-clean      the same without the accounts that are
 #                               refused (nothing for the phase to refuse)
+#         --home-owner X OWNER:UID GROUP:GID  (repeatable)
+#                               records home/X (created, with one file, if
+#                               the fixture has none) under those owner and
+#                               group NAMES and ids, as host-backup's plain
+#                               tar does. With any --home-owner, every other
+#                               top-level home dir is recorded as root:0
+#                               root:0 by name; without, all members are
+#                               numeric 0/0 as before
 #
 #   fx_root <dir> [--codename C] [--etc] [--apt] [--accounts]
 #       builds a target tree (the "fresh host") to restore into. --etc adds
@@ -317,7 +325,8 @@ _fx_accounts_root() {
 fx_archive() {
   local dir=$1 id=debian codename=trixie osr=file usrlib=0 lsb=0 debver=0 debsrc=0 srclist=0 etc=0
   local apt=0 pkglist=1 accounts=0
-  local src nest m
+  local src nest m x own grp
+  local -a homeown=()
   local -a members=()
   shift
   while [[ $# -gt 0 ]]; do
@@ -338,6 +347,7 @@ fx_archive() {
       --no-pkg-list) pkglist=0; shift ;;
       --accounts) accounts=1; shift ;;
       --accounts-clean) accounts=2; shift ;;
+      --home-owner) homeown+=("$2 $3 $4"); shift 4 ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -426,6 +436,10 @@ fx_archive() {
     printf 'bash\t\t\t\t\t\tinstall\ncurl\t\t\t\t\t\tinstall\n# %s\n' "$FX_SENTINEL" > "$src/pkg-selections.txt"
   fi
   if [[ $pkglist -eq 0 ]]; then rm -f "$src/pkg-selections.txt"; fi
+  for m in "${homeown[@]}"; do
+    x="${m%% *}"
+    if [[ ! -d "$src/home/$x" ]]; then _fx_file "$src/home/$x/$x.txt" 644 "file of $x"; fi
+  done
 
   _fx_settle "$src"
   # Only the paths host-backup names, so (as there) usr/, usr/local/, var/
@@ -434,7 +448,28 @@ fx_archive() {
            var/backups/hostkeeper/app/20261130-020000.tar.gz pkg-selections.txt usr/lib/os-release; do
     if [[ -e "$src/$m" || -L "$src/$m" ]]; then members+=("$m"); fi
   done
-  (cd "$src" && tar -czf "$dir/$FX_NAME" --sort=name --owner=0 --group=0 --numeric-owner -- "${members[@]}")
+  if [[ ${#homeown[@]} -eq 0 ]]; then
+    (cd "$src" && tar -czf "$dir/$FX_NAME" --sort=name --owner=0 --group=0 --numeric-owner -- "${members[@]}")
+  else
+    # Everything but home/ numeric as above; then home/ itself and each
+    # top-level home dir appended with its recorded names.
+    (
+      cd "$src" || exit 1
+      ms=()
+      for m in "${members[@]}"; do [[ "$m" == home ]] || ms+=("$m"); done
+      tar -cf "$dir/.fx.tar" --sort=name --owner=0 --group=0 --numeric-owner -- "${ms[@]}"
+      tar -rf "$dir/.fx.tar" --no-recursion --owner=root:0 --group=root:0 -- home
+      for x in $(cd home && ls -A | LC_ALL=C sort); do
+        own=root:0 grp=root:0
+        for m in "${homeown[@]}"; do
+          if [[ "${m%% *}" == "$x" ]]; then read -r _ own grp <<< "$m"; fi
+        done
+        tar -rf "$dir/.fx.tar" --sort=name --owner="$own" --group="$grp" -- "home/$x"
+      done
+    )
+    gzip -n -c "$dir/.fx.tar" > "$dir/$FX_NAME"
+    rm -f "$dir/.fx.tar"
+  fi
   rm -rf "$src"
   echo "$dir/$FX_NAME"
 }

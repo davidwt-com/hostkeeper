@@ -104,7 +104,7 @@ survey_verdict() {
       echo "$RESTORE_HINT" ;;
     PARTIAL)
       echo "next: some state matches, some does not. Run the restore with every"
-      echo "  phase offered; phases with nothing to change report 'already done':"
+      echo "  phase offered; phases with nothing to change report 'already done' (or 'incomplete' with what was refused):"
       echo "$RESTORE_HINT" ;;
     CROSS-RELEASE)
       echo "next: same distribution, different release. The runner will use"
