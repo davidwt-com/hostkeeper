@@ -26,6 +26,26 @@ VOLATILE_KEYS=(uptime ipv4 ipv6 kernel)
 # fact <file> <key>: the value of "key: value", empty if absent.
 fact() { sed -n "s/^$2: //p" "$1" 2>/dev/null | head -n1; }
 
+# num <file> <key>: the fact as a plain decimal number (leading zeros
+# dropped), or nothing when it is not one. Fact values come from the host or
+# a baseline saved from it, and bash arithmetic (`$(( ))`, `[[ -gt ]]`)
+# evaluates its operands as expressions: an array subscript there runs a
+# command substitution, an empty value is a syntax error, and 08 is a bad
+# octal number. So only what this prints may ever reach arithmetic; at most
+# 18 digits, so it cannot overflow.
+num() {
+  local v
+  v="$(fact "$1" "$2")"
+  [[ "$v" =~ ^[0-9]{1,18}$ ]] || return 0
+  printf '%s' "$((10#$v))"
+}
+
+# strip_controls: stdin to stdout without control characters other than tab
+# and newline (C0 and DEL): the host's facts are printed to the operator's or
+# agent's terminal and saved as baselines, and must not carry escape
+# sequences into either.
+strip_controls() { LC_ALL=C tr -d '\000-\010\013-\037\177'; }
+
 is_volatile() {
   local k
   for k in "${VOLATILE_KEYS[@]}"; do [[ "$k" == "$1" ]] && return 0; done
@@ -48,7 +68,7 @@ RESTORE_HINT='  ./restore-host-backup.sh archive/<date>/<archive>
 # Precedence: UNREACHABLE, UNKNOWN, OTHER-DISTRIBUTION, CROSS-RELEASE,
 # SAME-DISK, FRESH, PARTIAL.
 survey_verdict() {
-  local base="$1" cur="$2" k key
+  local base="$1" cur="$2" k key cm bm cpk bpk
   local -a diffs=() info=()
 
   if [[ "$(fact "$cur" reachable)" != "yes" ]]; then
@@ -71,6 +91,11 @@ survey_verdict() {
     if is_volatile "$key"; then info+=("$key"); else diffs+=("$key"); fi
   done < <(sed -n 's/^\([a-z0-9_]*\): .*/\1/p' "$base")
 
+  # The numeric facts, checked (num): one that is not a number leaves its
+  # variable empty, and FRESH then cannot hold, so the verdict is PARTIAL.
+  cm="$(num "$cur" machine_id_mtime)" bm="$(num "$base" machine_id_mtime)"
+  cpk="$(num "$cur" pkg_count)" bpk="$(num "$base" pkg_count)"
+
   local verdict
   if [[ "$(fact "$cur" os_id)" != "$(fact "$base" os_id)" ]]; then
     verdict=OTHER-DISTRIBUTION
@@ -81,9 +106,10 @@ survey_verdict() {
        && "$(fact "$cur" wrapper_present)" == "yes" \
        && "$(fact "$cur" wrapper_grant)" == "yes" ]]; then
     verdict=SAME-DISK
-  elif [[ "$(fact "$cur" machine_id_mtime)" -gt "$(fact "$base" machine_id_mtime)" ]] 2>/dev/null \
+  elif [[ -n "$cm" && -n "$bm" && -n "$cpk" && -n "$bpk" ]] \
+       && (( cm > bm )) \
        && [[ "$(fact "$cur" wrapper_present)" == "no" ]] \
-       && [[ $(( $(fact "$cur" pkg_count) * 10 )) -lt $(( $(fact "$base" pkg_count) * 6 )) ]] 2>/dev/null; then
+       && (( cpk * 10 < bpk * 6 )); then
     # Integer form of pkg_count < 0.6 * baseline.
     verdict=FRESH
   else
@@ -130,10 +156,15 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+# Offline: the comparison runs in a subshell and its status is the exit
+# status. An error inside it (bash abandons the whole compound command on an
+# arithmetic syntax error, say) ends only the subshell, never skips this
+# exit, so --compare cannot fall through to the live path below.
 if [[ "$mode" == offline ]]; then
   [[ -f "$cmp_cur" ]] || { echo "error: no such facts file: $cmp_cur" >&2; exit 1; }
-  survey_verdict "$cmp_base" "$cmp_cur"
-  exit 0
+  rc=0
+  ( survey_verdict "$cmp_base" "$cmp_cur" ) || rc=$?
+  exit "$rc"
 fi
 
 # Refuse an existing same-day baseline before connecting.
@@ -142,6 +173,10 @@ if [[ "$mode" == baseline && -e "$today_file" && $force -eq 0 ]]; then
   echo "refused: $today_file already exists (use --force to overwrite)" >&2
   exit 1
 fi
+
+# Belt and braces, as its own top-level command: whatever cut the offline
+# block short, an offline run stops here, before .env is sourced.
+[[ "$mode" != offline ]] || exit 1
 
 # shellcheck source=ssh-lib.sh
 source ./ssh-lib.sh
@@ -196,10 +231,12 @@ REMOTE
   hostkeeper_ssh "bash -s" <<<"$script"
 }
 
-# A failed connection is a result, not a script error.
+# A failed connection is a result, not a script error. What the host sent is
+# stripped of control characters once, here, before it is printed or saved.
 if ! facts="$(collect_facts 2>/dev/null)" || [[ -z "$facts" ]]; then
   facts="reachable: no"
 fi
+facts="$(printf '%s\n' "$facts" | strip_controls)"
 
 if [[ "$mode" == baseline ]]; then
   if [[ "$(fact <(echo "$facts") reachable)" != "yes" ]]; then
