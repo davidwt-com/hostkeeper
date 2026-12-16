@@ -383,7 +383,14 @@ for case in "to-addr|-A ufw-user-input -p tcp -d $ADDR --dport 22 -j ACCEPT" \
             "drop-first|-A ufw-user-input -p tcp --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
             "source-drop|-A ufw-user-input -p tcp -s $ADDR --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
             "iface-reject|-A ufw-user-input -i eth0 -p tcp --dport 22 -j REJECT|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
-            "all-ports-drop|-A ufw-user-input -s $ADDR -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
+            "all-ports-drop|-A ufw-user-input -s $ADDR -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
+            "sport-accept|-A ufw-user-input -p tcp --sport 22 -j ACCEPT" \
+            "sports-accept|-A ufw-user-input -p tcp -m multiport --sports 22,53 -j ACCEPT" \
+            "conntrack-accept|-A ufw-user-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" \
+            "extra-match-accept|-A ufw-user-input -p tcp --dport 22 -m conntrack --ctstate NEW -j ACCEPT" \
+            "negproto-drop|-A ufw-user-input ! -p udp -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
+            "return-first|-A ufw-user-input -p tcp --dport 22 -j RETURN|-A ufw-user-input -p tcp --dport 22 -j ACCEPT" \
+            "unknown-target|-A ufw-user-input -p tcp --dport 22 -j hk-custom|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
   label="${case%%|*}"
   IFS='|' read -r -a lines <<< "${case#*|}"
   new_env "svc-$label"
@@ -441,6 +448,86 @@ printf 'IPV6=no\n' > "$R/etc/default/ufw"
 ARC="$(fx_archive "$E/a")"
 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
 t_grep '^systemctl restart ufw$' "$CALLS" "services, IPV6=no: user6.rules not needed, ufw restarted"
+
+# rr_ufw_allows, sourced: none of these admits 2222, which no rule names as a
+# destination port (the review's probe forms).
+ufw_probe() {
+  (
+    source "$RUNNER"
+    ROOT="$T_TMP/ufw-probe"
+    mkdir -p "$ROOT/etc/ufw"
+    { echo "*filter"; printf '%s\n' "$@"; echo "COMMIT"; } > "$ROOT/etc/ufw/user.rules"
+    if rr_ufw_allows user.rules ufw 2222; then echo ALLOWS; else echo blocks; fi
+  )
+}
+for case in "-A ufw-user-input -p tcp --sport 22 -j ACCEPT" \
+            "-A ufw-user-input -p tcp -m multiport --sports 22,53 -j ACCEPT" \
+            "-A ufw-user-input -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" \
+            "-A ufw-user-input ! -p udp -j DROP|-A ufw-user-input -p tcp --dport 2222 -j ACCEPT" \
+            "-A ufw-user-input -p tcp --dport 2222 -j RETURN|-A ufw-user-input -p tcp --dport 2222 -j ACCEPT" \
+            "-A ufw-user-input -j hk-custom|-A ufw-user-input -p tcp --dport 2222 -j ACCEPT"; do
+  IFS='|' read -r -a lines <<< "$case"
+  t_eq "$(ufw_probe "${lines[@]}")" "blocks" "rr_ufw_allows 2222: ${lines[0]}"
+done
+t_eq "$(ufw_probe "-A ufw-user-input -p tcp --dport 2222 -j ACCEPT")" "ALLOWS" "rr_ufw_allows 2222: a plain accept for 2222 allows"
+
+# --- a drop for the ssh port in the restored before/after rules blocks too --------------
+
+for case in "before|before.rules|-A ufw-before-input -p tcp --dport 22 -j DROP|warn: ufw rules do not allow ssh port 22$" \
+            "after6|after6.rules|-A ufw6-after-input -p tcp -m multiport --dports 20:30 -j REJECT|warn: ufw IPv6 rules do not allow ssh port 22$"; do
+  IFS='|' read -r label file line want <<< "$case"
+  new_env "svc-$label"
+  rules 22
+  { echo "*filter"; echo "$line"; echo "COMMIT"; } > "$R/etc/ufw/$file"
+  ARC="$(fx_archive "$E/a")"
+  STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+  t_grep "$want" "$OUT" "services, a drop in $file: warning"
+  t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, a drop in $file: ufw left alone"
+done
+new_env svc-before-other
+rules 22
+printf '%s\n' "*filter" "-A ufw-before-input -m conntrack --ctstate INVALID -j DROP" \
+  "-A ufw-before-input -p tcp --dport 2222 -j DROP" "COMMIT" > "$R/etc/ufw/before.rules"
+ARC="$(fx_archive "$E/a")"
+STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+t_grep '^systemctl restart ufw$' "$CALLS" "services, before.rules drops that do not name the ssh port: ufw restarted"
+
+# --- ssh is never restarted onto a port the loaded firewall drops ------------------------
+
+# ufw active and fine as it is; its restored rules admit only 22; the restored
+# sshd configuration (newer than sshd's start) moves sshd to 2222.
+new_env svc-lock
+rules 22
+mkdir -p "$R/etc/ssh"
+echo "Port 2222" > "$R/etc/ssh/sshd_config"
+ARC="$(fx_archive "$E/a")"
+STUB_SSHD_PORT=2222 STUB_SS_PORTS=22 STUB_SYSTEMCTL_SINCE="ssh=946684800" rr "yes\n" "$ARC" services
+t_eq "$RC" "0" "lock-out: exit 0"
+t_grep 'warn: ufw rules do not allow ssh port 2222$' "$OUT" "lock-out: the ufw warning"
+t_grep 'warn: ssh left as it is: ufw is active' "$OUT" "lock-out: ssh is left alone, and says why"
+t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "lock-out: ssh not restarted"
+t_grep 'services: incomplete: ssh not restarted' "$OUT" "lock-out: incomplete"
+# (a): ufw not active, and the phase does not start it (its gate failed): ssh may restart.
+STUB_SYSTEMCTL_INACTIVE=ufw STUB_SSHD_PORT=2222 STUB_SS_PORTS=22 STUB_SYSTEMCTL_SINCE="ssh=946684800" \
+  rr "yes\n" "$ARC" services
+t_grep '^systemctl restart ssh$' "$CALLS" "lock-out, ufw not active: ssh restarted"
+t_nogrep '^systemctl (restart|enable|start)[a-z -]* ufw' "$CALLS" "lock-out, ufw not active: ufw not started"
+STUB_SYSTEMCTL_NOUNIT=ufw STUB_SSHD_PORT=2222 STUB_SS_PORTS=22 STUB_SYSTEMCTL_SINCE="ssh=946684800" \
+  rr "yes\n" "$ARC" services
+t_grep '^systemctl restart ssh$' "$CALLS" "lock-out, ufw not installed: ssh restarted"
+
+# The firewall is checked again right before ssh: here sshd's listener moves
+# to 2222 between the preview (ss calls 1 and 2) and the apply.
+new_env svc-lock-late
+rules 22
+mkdir -p "$R/etc/ssh"
+echo "Port 22" > "$R/etc/ssh/sshd_config"
+ARC="$(fx_archive "$E/a")"
+STUB_SS_LATER="3 2222" STUB_SYSTEMCTL_SINCE="ssh=946684800" rr "yes\n" "$ARC" services
+t_grep 'service ssh: systemctl restart' "$OUT" "lock-out, late: the preview planned the restart"
+t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "lock-out, late: ssh not restarted after all"
+t_grep 'warn: ssh left as it is: ufw is active' "$OUT" "lock-out, late: says why"
+t_grep 'services: incomplete: ssh not restarted' "$OUT" "lock-out, late: incomplete"
 
 # --- the ports ufw must admit: those sshd listens on now AND the configured ones -------
 

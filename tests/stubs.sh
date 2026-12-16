@@ -66,6 +66,8 @@
 #   STUB_SS_PORTS         ports `ss -Hltnp` shows sshd listening on (all
 #                         addresses), default "22"; "none" shows no listener;
 #                         STUB_SS_FAIL set makes ss exit 1
+#   STUB_SS_LATER         "N PORTS": from the run's N-th `ss` call on, show
+#                         PORTS instead (a listener that changes mid-run)
 #   STUB_IP_ADDRS         whitespace-separated addresses `ip -o addr` lists
 #                         (besides loopback); STUB_IP_FAIL set makes ip exit 1
 #
@@ -391,7 +393,12 @@ case "$name" in
     ;;
   ss)
     if [[ -n "${STUB_SS_FAIL:-}" ]]; then exit 1; fi
-    for p in ${STUB_SS_PORTS:-22}; do
+    ports="${STUB_SS_PORTS:-22}"
+    if [[ -n "${STUB_SS_LATER:-}" ]] \
+       && (( $(grep -c '^ss ' "$STUB_STATE/calls.log") >= ${STUB_SS_LATER%% *} )); then
+      ports="${STUB_SS_LATER#* }"
+    fi
+    for p in $ports; do
       [[ "$p" == none ]] && continue
       echo "LISTEN 0      128             [::]:$p             [::]:*    users:((\"sshd\",pid=100,fd=3))"
     done
