@@ -1100,6 +1100,20 @@ t_grep 'services: ssh restarted on its pre-restore configuration' "$OUT" "INT du
 t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "INT during the steps: /etc/ssh identical to before the restore"
 t_grep 'services: incomplete: .*new login not confirmed, ssh put back' "$OUT" "INT during the steps: incomplete"
 t_grep 'restore run finished' "$OUT" "INT during the steps: the run reaches its normal end"
+# A hangup while ssh is being restarted (before the hold): caught, not exit
+# 129; ssh put back, the rest of the run in hold.log.
+new_env hold-hup-steps --etc
+rules 22
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+STUB_SYSTEMCTL_KILL="HUP restart ssh" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+log="$(ls "$B"/pre-restore/*/hold.log 2>/dev/null | tail -1)"
+cat ${log:+"$log"} /dev/null >> "$ALL"
+t_eq "$RC" "0" "HUP during the steps: the run goes on to its end (exit 0, not 129)"
+t_grep 'hung up before the hold; putting ssh back' "${log:-/dev/null}" "HUP during the steps: caught, ssh put back (in hold.log)"
+t_grep 'restore run finished' "${log:-/dev/null}" "HUP during the steps: the rest of the run is in hold.log"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "HUP during the steps: /etc/ssh identical to before the restore"
 # A Ctrl-C right after ufw was restarted: ssh is not restarted at all, and the
 # hold goes straight to the ufw recovery.
 STUB_SYSTEMCTL_KILL="INT restart ufw" STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
