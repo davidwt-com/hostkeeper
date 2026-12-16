@@ -236,7 +236,9 @@ do_host_backup() {
   echo "      backup, run compose-backup <project> first."
 
   # Missing paths are skipped, not fatal: not every host has every one.
-  for p in /etc /root /usr/local/sbin /var/spool/cron /home; do
+  # /usr/lib/os-release is the real file behind the /etc/os-release symlink,
+  # so a restore can tell which distribution and release the archive is from.
+  for p in /etc /usr/lib/os-release /root /usr/local/sbin /var/spool/cron /home; do
     if [[ -e "$p" ]]; then paths+=("$p"); fi
   done
 
