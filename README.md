@@ -125,8 +125,8 @@ For a host that was rebuilt, moved, or lost its disk. It restores from a
    `./restore-survey.sh --baseline` saves the facts to
    `archive/<date>/survey-baseline.txt`.
 2. **Survey** on the new host: `./restore-survey.sh`. It compares against
-   the newest baseline (or `--against FILE`) and gives a verdict: `SAME
-   DISK`, `FRESH`, `PARTIAL`, `CROSS-RELEASE`, `OTHER DISTRIBUTION`,
+   the newest baseline (or `--against FILE`) and gives a verdict:
+   `SAME-DISK`, `FRESH`, `PARTIAL`, `CROSS-RELEASE`, `OTHER-DISTRIBUTION`,
    `UNREACHABLE` or `UNKNOWN`, then a `next:` block with the commands to run.
 3. **Restore**, yourself, from a real terminal (the script refuses without
    one): `./restore-host-backup.sh archive/<date>/<archive> [phase ...]`.
@@ -154,11 +154,6 @@ different distribution is refused before anything is written.
 **Acceptance run on a healthy host:** offer every phase and answer `no` to
 each. The previews should be empty or close to it; anything else is a bug
 in the path mapping.
-
-**Tests:** `bash tests/run-all.sh` runs the offline suite. The opt-in
-container test (`DOCKER="sg docker -c docker" bash tests/integration/run.sh`,
-or plain `bash tests/integration/run.sh`) runs the real runner as root in
-throwaway Debian containers.
 
 ## Updating the wrapper
 
