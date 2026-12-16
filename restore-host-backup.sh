@@ -123,8 +123,11 @@ local_runner_sum="$(sha256sum "remote/${RUNNER}" | awk '{print $1}')"
 # never readable by anyone else, and only rename once both checksums match:
 # nothing at the final names is ever an unverified copy.
 echo "uploading ${arc} and ${RUNNER} to your remote home..."
-uploaded=1
 hostkeeper_ssh "umask 077 && cd ~ && rm -f -- ${arc}.part ${RUNNER}.part && : > ${arc}.part && : > ${RUNNER}.part"
+# Armed only now: until the first byte is sent there is nothing secret to
+# leave behind, and a host that is unreachable from the start (say, before
+# HostName points at a new box) must not raise a false alarm.
+uploaded=1
 scp -q "${HOSTKEEPER_SSH_OPTS[@]}" "$arc_path" "${SSH_ALIAS}:${arc}.part"
 scp -q "${HOSTKEEPER_SSH_OPTS[@]}" "remote/${RUNNER}" "${SSH_ALIAS}:${RUNNER}.part"
 
@@ -155,7 +158,7 @@ case "$rc" in
   2)   echo "a phase failed and was rolled back; the run stopped there (see above)." >&2 ;;
   255) echo "the ssh connection failed or dropped during the session." >&2 ;;
   129|130|143) echo "the restore run was interrupted (exit ${rc})." >&2 ;;
-  *)   echo "the runner refused (exit ${rc}) — see its message above." >&2 ;;
+  *)   echo "the runner refused, or sudo did not start it (exit ${rc}) — see the message above." >&2 ;;
 esac
 echo "next: re-run ./restore-survey.sh to see where the host stands."
 exit "$rc"

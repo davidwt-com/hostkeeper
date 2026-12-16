@@ -214,6 +214,18 @@ t_grep 'bad archive name' "$T_TMP/err.txt" "no .env, bad name: validated first"
 t_nogrep '\.env' "$T_TMP/err.txt" "no .env, bad name: .env never consulted"
 mv "$REPO/env.aside" "$REPO/.env"
 
+# --- host unreachable from the start ------------------------------------------------
+
+# Nothing was sent, so there is nothing to warn about (the usual case before
+# the HostName points at a new box).
+reset_state
+touch "$STATE/dropped"
+run_script "$ARC" etc
+t_eq "$([[ $RC -ne 0 ]] && echo nonzero)" nonzero "unreachable: nonzero exit"
+t_nogrep 'WARNING' "$T_TMP/err.txt" "unreachable: no false leftover warning"
+t_nofile "$STATE/scp.log" "unreachable: nothing uploaded"
+t_nofile "$STATE/run.log" "unreachable: runner never started"
+
 # --- happy path -------------------------------------------------------------------
 
 # Phases named out of order are put back into table order. A relative path is
@@ -259,7 +271,7 @@ t_eq "$RC" 1 "refused: exit 1"
 t_file "$STATE/run.log" "refused: runner was started"
 t_eq "$(home_listing)" "" "refused: uploads removed"
 t_nogrep 'WARNING' "$T_TMP/err.txt" "refused: no leftover warning"
-t_grep 'refused' "$T_TMP/err.txt" "refused: reported"
+t_grep 'refused, or sudo did not start it' "$T_TMP/err.txt" "refused: reported"
 
 # A failed, rolled-back phase passes the runner's exit code through.
 reset_state
