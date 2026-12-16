@@ -145,11 +145,28 @@ For a host that was rebuilt, moved, or lost its disk. It restores from a
    they were, while `apt` (installed packages), `accounts` (undone step by
    step), `projects` (docker, if it started it) and `services` (started
    units) say what stays.
+
+   **SSH safety.** `services` restarts sshd only if the restored
+   configuration passes `sshd -t`, listens on this host's addresses, and
+   would still let *you* in: it asks `sshd -T -C` about a login as your
+   user from the address your session comes from (so `Match` blocks
+   count), and needs key login on, your user and groups admitted by
+   `AllowUsers`/`AllowGroups`/`DenyUsers`/`DenyGroups`, and a key in the
+   keys file it resolves for you. Anything it cannot evaluate leaves ssh
+   alone and the phase `incomplete`. The etc phase likewise leaves the
+   archive's ufw config out when its rules would not admit every ssh port,
+   since a reboot would load them. After `services` restarts ssh or ufw it
+   waits: open a **new** login from another terminal with its own
+   connection, `ssh -o ControlMaster=no -o ControlPath=none <your
+   SSH_ALIAS>` (not `./connect.sh` or `./check.sh`, which reuse the
+   restore session's connection and prove nothing), then type `ok`.
+   Anything else, or a dropped session, puts `/etc/ssh` back as it was
+   before the restore and restarts sshd on it; if ufw was restarted too,
+   the runner prints how to turn it off from the provider's console.
 4. **Bring the containers up**: after `services`, the agent proposes
    `compose-up <project> confirm`, which you approve per run.
 5. **Post-move checklist**: DNS, anything bound to the old IP, then
-   `./check.sh` and your per-app status script. Open a second SSH session
-   before closing the first if `etc` touched `ssh/`.
+   `./check.sh` and your per-app status script.
 
 **Releases.** Restoring the same distribution and release is the normal
 mode. A different release of the same distribution is supported in

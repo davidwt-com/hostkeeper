@@ -22,9 +22,12 @@
 #   2. Upload the archive and remote/restore-runner.sh to your remote home as
 #      .part files (mode 0600), check both sha256 sums against the local
 #      copies, then rename them.
-#   3. One tty session: sudo bash ~/restore-runner.sh ~/<archive> [phase ...]
-#      — one password prompt; each phase previews, then asks for "yes".
-#      The runner moves the archive into BACKUP_ROOT/host/ when it stages it.
+#   3. One tty session: sudo bash ~/restore-runner.sh --client-addr <addr>
+#      ~/<archive> [phase ...] — one password prompt; each phase previews,
+#      then asks for "yes". <addr> is this session's client address, expanded
+#      by the remote shell (see run_line). The runner moves the archive into
+#      BACKUP_ROOT/host/ when it stages it. When services restarts ssh or ufw,
+#      it waits for "ok" once a new, non-multiplexed login works.
 #   4. On exit, remove whatever upload is still in your remote home (as you,
 #      no sudo) and warn, with the rm line, if anything could not be removed.
 #
@@ -86,7 +89,11 @@ cd "$(dirname "$0")"
 # shellcheck source=ssh-lib.sh
 source ./ssh-lib.sh
 
-run_line="sudo bash ~/${RUNNER} ~/${arc}"
+# The runner checks the restored sshd configuration for a login from the
+# address this session comes from before it restarts ssh. sudo drops
+# SSH_CONNECTION, so the REMOTE shell expands it here, before sudo runs: the
+# single quotes keep it literal on this side.
+run_line="sudo bash ~/${RUNNER} --client-addr "'"${SSH_CONNECTION%% *}"'" ~/${arc}"
 [[ ${#run_phases[@]} -eq 0 ]] || run_line+=" ${run_phases[*]}"
 
 # From the first upload on, the remote home may hold a root-secret copy. On
@@ -160,6 +167,15 @@ fi
 
 hostkeeper_ssh "cd ~ && mv -fT -- ${arc}.part ${arc} && mv -fT -- ${RUNNER}.part ${RUNNER}"
 echo "verified: ${arc} (sha256 ${local_arc_sum})"
+
+# When services restarts ssh or ufw, the runner holds this session open until
+# a NEW login works. One that rides this script's shared connection
+# (ControlMaster; connect.sh and check.sh do) proves nothing, so name one that
+# opens its own. (ssh-lib.sh already prints the alias.)
+echo "when the services phase restarts ssh or ufw, the runner waits until you have opened"
+echo "a NEW login from another terminal, with its own connection:"
+echo "  ssh -o ControlMaster=no -o ControlPath=none ${SSH_ALIAS}"
+echo "keep this session open until then."
 
 # One tty session for the whole run: one sudo password prompt, and every
 # phase's yes/N prompt answered in this terminal.

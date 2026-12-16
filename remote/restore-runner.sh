@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Restore a host-backup archive onto this host, phase by phase.
 #
-#   sudo bash restore-runner.sh [--root DIR] [--backup-root DIR] ARCHIVE [PHASE...]
+#   sudo bash restore-runner.sh [--root DIR] [--backup-root DIR] [--client-addr ADDR]
+#                               ARCHIVE [PHASE...]
 #
 # Runs as root ON THE HOST, started by the human-run restore-host-backup.sh,
 # which uploads this file next to the archive. Phases, always in this order:
@@ -27,7 +28,12 @@
 # removed on every one of these.
 #
 # --root exists for the tests (every path is written under it); the local
-# script never passes it. The file is sourceable: rr_main runs only when it is
+# script never passes it. --client-addr is the address the operator's ssh
+# session comes from (restore-host-backup.sh passes the first word of
+# SSH_CONNECTION, expanded by the remote shell before sudo, which drops that
+# variable); the services phase evaluates the restored sshd configuration for
+# a login from there before it restarts ssh. Empty means unknown: ssh is then
+# not restarted. The file is sourceable: rr_main runs only when it is
 # executed.
 #
 # Engine contract for phases (see rr_run_phase): a phase rr_phase_<name> that
@@ -93,9 +99,10 @@ OLD_CODENAME="" NEW_CODENAME=""
 PREVIEW_COUNT=0
 RR_LIST=""
 PHASES=()
+RR_CLIENT_ADDR=""
 
 rr_usage() {
-  echo "usage: restore-runner.sh [--root DIR] [--backup-root DIR] YYYYMMDD-HHMMSS.tar.gz [phase ...]" >&2
+  echo "usage: restore-runner.sh [--root DIR] [--backup-root DIR] [--client-addr ADDR] YYYYMMDD-HHMMSS.tar.gz [phase ...]" >&2
   echo "phases: ${RR_PHASES[*]}" >&2
   exit 1
 }
@@ -113,6 +120,7 @@ rr_parse_args() {
     case "$1" in
       --root) [[ $# -ge 2 ]] || rr_usage; ROOT=$2; shift 2 ;;
       --backup-root) [[ $# -ge 2 ]] || rr_usage; BACKUP_ROOT=$2; shift 2 ;;
+      --client-addr) [[ $# -ge 2 ]] || rr_usage; RR_CLIENT_ADDR=$2; shift 2 ;;
       -h|--help) rr_usage ;;
       --) shift; break ;;
       -*) rr_refuse "unknown option '$1'" ;;
@@ -135,6 +143,12 @@ rr_parse_args() {
     if [[ $# -eq 0 || -n "${seen[$q]:-}" ]]; then PHASES+=("$q"); fi
   done
 
+  # An IPv4 or IPv6 address: hex digits, dots and colons only (it reaches
+  # sshd -T -C). Empty is allowed and means unknown.
+  if [[ -n "$RR_CLIENT_ADDR" ]] && ! [[ "$RR_CLIENT_ADDR" =~ ^[0-9A-Fa-f.:]+$ && "$RR_CLIENT_ADDR" == *[.:]* \
+                                      && ${#RR_CLIENT_ADDR} -le 45 ]]; then
+    rr_refuse "--client-addr '$RR_CLIENT_ADDR' is not an IP address"
+  fi
   [[ -d "$ROOT" ]] || rr_refuse "--root '$ROOT' is not a directory"
   ROOT="$(cd "$ROOT" && pwd -P)"
   [[ -n "$BACKUP_ROOT" ]] || rr_refuse "--backup-root is empty"
@@ -3083,7 +3097,8 @@ RR_SVC_UFW_EN=0
 RR_SVC_SSH=""       # ssh's action (rr_svc_state), "" when ssh is left alone
 RR_SVC_PORTS=""     # the ssh ports rr_ufw_gate found admitted
 RR_UFW_FAIL=""      # why rr_ufw_gate last failed: ports or rules
-RR_SVC_DID=()       # ssh and ufw, once the apply acted on them (the reminder)
+RR_SVC_DID=()       # ssh and ufw, once the apply acted on them (the hold)
+RR_HOLD_HUP=0       # the session hung up during the hold
 
 # rr_svc_conf <unit>: the unit's configuration, as ROOT-relative paths (that
 # may not exist): what the etc phase restores for it.
@@ -3439,11 +3454,111 @@ rr_ssh_fw_ok() {
   ! systemctl is-active --quiet ufw
 }
 
+# rr_ssh_pat <pattern> <name>: 0 when an Allow/Deny pattern matches the name,
+# 1 when it does not, 2 when it cannot be evaluated here (anything but
+# letters, digits, _ . - and the wildcards * ?: a user@host form, a negation,
+# a character class), which callers treat as "would refuse the login".
+rr_ssh_pat() {
+  [[ "$1" =~ ^[A-Za-z0-9_.*?-]+$ ]] || return 2
+  # shellcheck disable=SC2053  # the pattern is meant to glob
+  [[ "$2" == $1 ]]
+}
+
+# RR_KEY_RE: a login-key line sshd would read (a key type, then base64); a
+# comment does not count. Only matched, never printed.
+RR_KEY_RE='^[^#]*(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]]+[A-Za-z0-9+/]'
+
+# rr_ssh_access: 0 when the restored sshd configuration, as sshd evaluates it
+# for this operator's login from the client address (`sshd -T -C`, so Match
+# blocks apply), would still let them in with a key: pubkeyauthentication is
+# yes; DenyUsers does not name them, AllowUsers (when set) does, DenyGroups
+# names none of their groups and AllowGroups (when set) names one (their
+# groups from this host's account files: the primary and every group listing
+# them); and one AuthorizedKeysFile, expanded for them (%h %u %U %%;
+# relative to the home), is a regular file here with a key line in it. The
+# operator is SUDO_USER. Conservative throughout: an unknown client address
+# or operator, a pattern it cannot evaluate, an unknown % token, or a
+# failing command counts as a refusal. Prints why and returns 1.
+rr_ssh_access() {
+  local u="${SUDO_USER:-}" b="${ROOT%/}" addr=$RR_CLIENT_ADDR conf pw x uid gid home
+  local k t f r out tok hit any=0
+  local -a groups=() pats=()
+  if [[ -z "$addr" ]]; then
+    echo "no client address (restore-host-backup.sh passes it as --client-addr), so the restored configuration cannot be checked for your login"
+    return 1
+  fi
+  if [[ -z "$u" || "$u" == root || ! "$u" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; then
+    echo "cannot tell which account you log in as (SUDO_USER is '${u}'), so the restored configuration cannot be checked for your login"
+    return 1
+  fi
+  pw="$(awk -F: -v u="$u" '$1 == u { print; exit }' "$b/etc/passwd" 2> /dev/null)"
+  IFS=: read -r x x uid gid x home x <<< "$pw"
+  if [[ -z "$pw" || ! "$uid" =~ ^[0-9]+$ || "$home" != /* ]]; then
+    echo "your account $u has no usable line in /etc/passwd"
+    return 1
+  fi
+  mapfile -t groups < <(awk -F: -v u="$u" -v g="$gid" '
+    $3 == g { print $1 }
+    { n = split($4, m, ","); for (i = 1; i <= n; i++) if (m[i] == u) print $1 }' "$b/etc/group" 2> /dev/null | sort -u)
+  if ! conf="$(sshd -T -C "user=$u,host=$addr,addr=$addr" 2> /dev/null)"; then
+    echo "could not read its configuration for your login (sshd -T -C user=$u,host=$addr,addr=$addr)"
+    return 1
+  fi
+  if [[ "$(awk '$1 == "pubkeyauthentication" { print $2 }' <<< "$conf")" != yes ]]; then
+    echo "it would not accept a key login (pubkeyauthentication is not yes for $u from $addr)"
+    return 1
+  fi
+  for k in denyusers allowusers denygroups allowgroups; do
+    mapfile -t pats < <(awk -v k="$k" '$1 == k { for (i = 2; i <= NF; i++) print $i }' <<< "$conf")
+    [[ ${#pats[@]} -gt 0 ]] || continue
+    hit=0
+    for t in "${pats[@]}"; do
+      if [[ "$k" == *users ]]; then
+        r=0; rr_ssh_pat "$t" "$u" || r=$?
+        if (( r == 2 )); then echo "$k entry '$t' cannot be checked here, so it may refuse $u"; return 1; fi
+        if (( r == 0 )); then hit=1; fi
+      else
+        for x in "${groups[@]}"; do
+          r=0; rr_ssh_pat "$t" "$x" || r=$?
+          if (( r == 2 )); then echo "$k entry '$t' cannot be checked here, so it may refuse $u"; return 1; fi
+          if (( r == 0 )); then hit=1; fi
+        done
+      fi
+    done
+    if [[ "$k" == deny* && $hit -eq 1 ]]; then echo "$k refuses $u"; return 1; fi
+    if [[ "$k" == allow* && $hit -eq 0 ]]; then echo "$k does not admit $u"; return 1; fi
+  done
+  while read -r tok; do
+    [[ -n "$tok" && "$tok" != none ]] || continue
+    out="" t=$tok
+    while [[ -n "$t" ]]; do
+      case "$t" in
+        %%*) out+=%; t=${t:2} ;;
+        %h*) out+=$home; t=${t:2} ;;
+        %u*) out+=$u; t=${t:2} ;;
+        %U*) out+=$uid; t=${t:2} ;;
+        %*) out=""; break ;;
+        *) out+=${t:0:1}; t=${t:1} ;;
+      esac
+    done
+    [[ -n "$out" ]] || continue
+    if [[ "$out" != /* ]]; then out="$home/$out"; fi
+    f="$b$out"
+    if [[ -f "$f" && ! -L "$f" ]] && grep -q -E -- "$RR_KEY_RE" "$f" 2> /dev/null; then any=1; break; fi
+  done < <(awk '$1 == "authorizedkeysfile" { for (i = 2; i <= NF; i++) print $i }' <<< "$conf")
+  if (( any == 0 )); then
+    echo "no AuthorizedKeysFile it names for $u holds a key here"
+    return 1
+  fi
+  return 0
+}
+
 # rr_ssh_gate: 0 when ssh may be (re)started on its restored configuration:
-# `sshd -t` passes, and every address it is told to listen on (`sshd -T`
+# `sshd -t` passes, every address it is told to listen on (`sshd -T`
 # listenaddress, but the wildcards) is one of this host's (`ip -o addr`):
-# sshd does not come up on an address the host lacks. Otherwise prints why
-# and returns 1; a failing command counts as a failure.
+# sshd does not come up on an address the host lacks, and the operator could
+# still log in under it (rr_ssh_access). Otherwise prints why and returns 1;
+# a failing command counts as a failure.
 rr_ssh_gate() {
   local conf have h a
   local -A mine=()
@@ -3466,7 +3581,7 @@ rr_ssh_gate() {
       return 1
     fi
   done < <(printf '%s\n' "$conf" | awk '$1 == "listenaddress" { print $2 }')
-  return 0
+  rr_ssh_access
 }
 
 # rr_services_preview: the plan, one counted line per unit to act on. Not
@@ -3567,16 +3682,155 @@ rr_services_steps() {
   return 0
 }
 
-# rr_services_apply: the steps, then the second-session reminder whenever
-# ssh or ufw was acted on, whether or not what follows succeeds.
-rr_services_apply() {
-  local rc=0 what
-  rr_services_steps || rc=1
-  if (( ${#RR_SVC_DID[@]} > 0 )); then
-    what="$(printf '%s and ' "${RR_SVC_DID[@]}")"
-    echo "services: ${what% and } restarted on the restored configuration. Before closing this"
-    echo "     session, open a second session and log in with it."
+# rr_ssh_revert: put the etc/ssh files the etc phase changed back as they were
+# before any restore, then `sshd -t` and restart ssh. The pre-restore state of
+# each path is its first record across every run's etc phase under
+# BACKUP_ROOT/pre-restore (the etc phase may have run in an earlier
+# invocation; oldest run first, so the state before any restore wins): a
+# path the apply log records as created is removed (and a directory it
+# created, once empty), one with a backup copy gets that copy back, and the
+# attributes the run snapshotted (.meta: mode, owner, mtime) are set again.
+# When no record exists, or sshd -t fails, nothing is restarted and the
+# recovery steps are printed instead. Returns 1 then.
+rr_ssh_revert() {
+  local base="${ROOT%/}" run log rec p t m u g mt n=0
+  local -A orig=() attr=()
+  local -a dirs=() paths=()
+  for log in "$BACKUP_ROOT"/pre-restore/*/etc.log; do
+    [[ -f "$log" ]] || continue
+    run="${log%/etc.log}"
+    while IFS= read -r -d '' rec; do
+      p="${rec:1}"
+      [[ "$p" == etc/ssh/* ]] || continue
+      if [[ "${rec:0:1}" == d ]]; then dirs+=("$p"); continue; fi
+      if [[ -z "${orig[$p]+x}" ]]; then orig[$p]=absent paths+=("$p"); fi
+    done < <(rr_log_created "$log")
+    if [[ -d "$run/etc/etc/ssh" ]]; then
+      while IFS= read -r -d '' p; do
+        p="etc/ssh/$p"
+        if [[ -z "${orig[$p]+x}" ]]; then orig[$p]="$run/etc/$p" paths+=("$p"); fi
+      done < <(find "$run/etc/etc/ssh" -mindepth 1 ! -type d -printf '%P\0')
+    fi
+    if [[ -f "$run/etc.meta" ]]; then
+      while IFS= read -r -d '' p && IFS= read -r -d '' m && IFS= read -r -d '' u \
+            && IFS= read -r -d '' g && IFS= read -r -d '' mt; do
+        [[ "$p" == etc/ssh || "$p" == etc/ssh/* ]] || continue
+        if [[ -z "${attr[$p]+x}" ]]; then attr[$p]="$m $u $g $mt"; fi
+      done < "$run/etc.meta"
+    fi
+  done
+  if [[ ${#paths[@]} -eq 0 && ${#attr[@]} -eq 0 ]]; then
+    echo "services: no pre-restore copy of /etc/ssh was found under $BACKUP_ROOT/pre-restore/"
+    echo "     (no etc phase changed it), so there is nothing to put back."
+    rr_ssh_recovery
+    return 1
   fi
+  for p in "${paths[@]}"; do
+    t="$base/$p"
+    if [[ "${orig[$p]}" == absent ]]; then
+      if [[ -L "$t" || ( -e "$t" && ! -d "$t" ) ]]; then
+        rm -f -- "$t" && echo "  removed: $(rr_log_name "$p") (the restore created it)" && n=$((n + 1))
+      fi
+    elif [[ ! -d "$t" || -L "$t" ]]; then
+      rm -f -- "$t" && cp -a -- "${orig[$p]}" "$t" && echo "  put back: $(rr_log_name "$p")" && n=$((n + 1))
+    fi
+  done
+  for (( m = ${#dirs[@]} - 1; m >= 0; m-- )); do
+    t="$base/${dirs[m]}"
+    if [[ -d "$t" && ! -L "$t" ]] && rmdir -- "$t" 2> /dev/null; then
+      echo "  removed: $(rr_log_name "${dirs[m]}")/ (the restore created it)"
+    fi
+  done
+  for p in "${!attr[@]}"; do
+    t="$base/$p"
+    [[ -e "$t" || -L "$t" ]] || continue
+    read -r m u g mt <<< "${attr[$p]}"
+    chown -h "$u:$g" -- "$t" 2> /dev/null || true
+    if [[ ! -L "$t" ]]; then chmod "$m" -- "$t" 2> /dev/null || true; fi
+    touch -h -d "@$mt" -- "$t" 2> /dev/null || true
+  done
+  echo "services: /etc/ssh is as it was before the restore ($n file(s) put back or removed)"
+  if ! sshd -t > /dev/null 2>&1; then
+    echo "services: sshd -t FAILED on the pre-restore configuration; ssh not restarted"
+    rr_ssh_recovery
+    return 1
+  fi
+  echo "services: systemctl restart ssh"
+  if ! systemctl restart ssh; then
+    echo "services: systemctl restart ssh FAILED"
+    rr_ssh_recovery
+    return 1
+  fi
+  echo "services: ssh restarted on its pre-restore configuration"
+}
+
+# rr_ssh_recovery: what the operator can do by hand (from the provider's
+# console, or a login still open) when the runner could not put ssh back.
+rr_ssh_recovery() {
+  echo "services: recovery, by hand (from the provider's console, or a login still open):"
+  echo "     - compare /etc/ssh with the copies under $BACKUP_ROOT/pre-restore/*/etc/etc/ssh/"
+  echo "       and put back what refuses your login"
+  echo "     - see how sshd treats your login: sshd -T -C user=<you>,host=<your address>,addr=<your address>"
+  echo "       (pubkeyauthentication, allowusers/allowgroups, denyusers/denygroups, authorizedkeysfile)"
+  echo "     - then: sshd -t && systemctl restart ssh"
+  if [[ " ${RR_SVC_DID[*]} " == *" ufw "* ]]; then
+    echo "     - ufw was restarted on the restored rules: if they drop ssh, ufw disable (and fix the"
+    echo "       rules before enabling it again)"
+  fi
+}
+
+# rr_services_hold: after ssh or ufw was restarted on the restored
+# configuration, keep this session open until the operator has proved, from
+# another terminal, that a NEW login works: not one that rides this session's
+# multiplexed connection (connect.sh, check.sh), which proves nothing. Only
+# the exact word "ok" ends the hold; anything else, EOF, or a hangup (the
+# session dropped: very likely the lockout itself) puts /etc/ssh back on its
+# pre-restore configuration (rr_ssh_revert) and leaves the phase incomplete;
+# the run then goes on to its normal end. A hangup during the hold is caught,
+# not fatal, so the revert still runs.
+rr_services_hold() {
+  local what ans=""
+  what="$(printf '%s and ' "${RR_SVC_DID[@]}")"
+  echo "services: ${what% and } restarted on the restored configuration. Do NOT close this session."
+  echo "     Open a NEW login now from another terminal, with its own connection (./connect.sh"
+  echo "     and ./check.sh reuse this session's connection and prove nothing):"
+  echo "       ssh -o ControlMaster=no -o ControlPath=none <your ssh alias>"
+  RR_HOLD_HUP=0
+  trap 'RR_HOLD_HUP=1' HUP
+  printf 'services: type ok once that login works (anything else puts ssh back): '
+  IFS= read -r ans || true
+  [[ -t 0 ]] || echo
+  if [[ "$ans" == ok && $RR_HOLD_HUP -eq 0 ]]; then
+    trap 'exit 129' HUP
+    echo "services: new login confirmed"
+    return 0
+  fi
+  if (( RR_HOLD_HUP == 1 )); then
+    echo "services: the session hung up during the hold; putting ssh back"
+  else
+    echo "services: no ok; putting ssh back on its pre-restore configuration"
+  fi
+  if rr_ssh_revert; then
+    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh put back"
+    # Putting ssh back does nothing about the firewall.
+    if [[ " ${RR_SVC_DID[*]} " == *" ufw "* ]]; then
+      echo "services: ufw was restarted on the restored rules too, and stays so. If a new login"
+      echo "     still fails, they may drop ssh: ufw disable (from the provider's console), then fix"
+      echo "     the rules before enabling it again."
+    fi
+  else
+    RR_INCOMPLETE="${RR_INCOMPLETE:+$RR_INCOMPLETE, }new login not confirmed, ssh NOT put back"
+  fi
+  trap 'exit 129' HUP
+  return 0
+}
+
+# rr_services_apply: the steps, then the hold (rr_services_hold) whenever ssh
+# or ufw was acted on, whether or not the steps succeeded.
+rr_services_apply() {
+  local rc=0
+  rr_services_steps || rc=1
+  if (( ${#RR_SVC_DID[@]} > 0 )); then rr_services_hold || true; fi
   return $rc
 }
 

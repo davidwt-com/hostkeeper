@@ -23,6 +23,7 @@ stubs_install "$BIN" "$STATE"
 ALL="$T_TMP/all-output.txt"   # every run's stdout+stderr, for the leak check
 : > "$ALL"
 N=0
+RR_ARGS=()                    # extra runner options for every run (services sets them)
 VOLS=var/lib/docker/volumes
 MP="$VOLS/p_data/_data"       # where the docker stub puts p_data, under R
 
@@ -51,7 +52,7 @@ rr() {
   if [[ -f "$frs" ]]; then fri=(-i "$frs"); fi
   printf '%b' "$answers" \
     | ROOT="$R" PATH="$BIN:$PATH" fakeroot "${fri[@]}" -s "$frs" -- \
-        bash "$RUNNER" --root "$R" --backup-root "$B" "$@" > "$OUT" 2>&1
+        bash "$RUNNER" --root "$R" --backup-root "$B" ${RR_ARGS[@]+"${RR_ARGS[@]}"} "$@" > "$OUT" 2>&1
   RC=$?
   cat "$OUT" >> "$ALL"
   # The runner moves the archive into BACKUP_ROOT/host/; a re-run names it there.
@@ -343,6 +344,23 @@ t_grep 'projects: check ok' "$OUT" "left to root: projects check ok"
 
 # ============================== services ======================================
 
+# From here on every target has the operator's account (alice, whose login
+# keys fx_root puts in place), and every run comes as alice (SUDO_USER) from
+# CLIENT (--client-addr): what the ssh gate's access check needs before ssh
+# may be restarted. The address is built at run time (no literal here).
+CLIENT="$(printf '2001:db8::%d' 7)"
+export SUDO_USER=alice
+RR_ARGS=(--client-addr "$CLIENT")
+new_env() {
+  local name=$1; shift
+  E="$T_TMP/$name"
+  R="$E/root"
+  B="$E/broot"
+  fx_root "$R" --accounts "$@"
+  mkdir -p "$R/$VOLS"
+  touch -d "$FX_MTIME" "$R/var/lib/docker/volumes" "$R/var/lib/docker" "$R/var/lib" "$R/var"
+}
+
 # rules <ports...>: the host's restored ufw rules, allowing each port, for
 # IPv4 (user.rules) and IPv6 (user6.rules, whose chains ufw names ufw6-*).
 rules() {
@@ -364,7 +382,7 @@ rules() {
 new_env svc-allow
 rules 2222
 ARC="$(fx_archive "$E/a")"
-STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\nok\n" "$ARC" services
 t_eq "$RC" "0" "services, port allowed: exit 0"
 t_grep '^systemctl restart ufw$' "$CALLS" "services, port allowed: systemctl restart ufw"
 t_grep '^systemctl enable ufw$' "$CALLS" "services, port allowed: ufw enabled"
@@ -706,7 +724,7 @@ ARC="$(fx_archive "$E/a")"
 STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_INACTIVE=fail2ban rr "yes\n" "$ARC" services
 t_eq "$RC" "2" "reminder: the check fails (fail2ban stays down)"
 t_grep '^systemctl restart ufw$' "$CALLS" "reminder: ufw was restarted"
-t_grep 'second session' "$OUT" "reminder: printed even though the check failed"
+t_grep 'Open a NEW login now' "$OUT" "hold: reached even though the check failed"
 # ufw restarted, then the ssh restart fails: the apply fails, the reminder still prints.
 mkdir -p "$R/etc/ssh"
 echo "Port 22" > "$R/etc/ssh/sshd_config"
@@ -714,7 +732,7 @@ STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_SYSTEMCTL_
   rr "yes\n" "$ARC" services
 t_eq "$RC" "2" "reminder: the ssh restart fails"
 t_grep '^systemctl restart ufw$' "$CALLS" "reminder, failed apply: ufw was restarted"
-t_grep 'second session' "$OUT" "reminder: printed even though the apply failed"
+t_grep 'Open a NEW login now' "$OUT" "hold: reached even though the apply failed"
 
 # --- ssh: sshd -t must pass before it is started; second-session reminder -------------
 
@@ -738,9 +756,9 @@ t_eq "$RC" "0" "services, non-local ListenAddress: exit 0"
 t_grep 'warn: ssh left as it is: ListenAddress .* is not an address of this host' "$OUT" "services, non-local ListenAddress: warning"
 t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "services, non-local ListenAddress: ssh not restarted"
 t_grep 'services: incomplete: ssh not restarted' "$OUT" "services, non-local ListenAddress: incomplete"
-STUB_IP_ADDRS="$ADDR" STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_SSHD_LISTEN="$ADDR:22 [::]:22" rr "yes\n" "$ARC" services
+STUB_IP_ADDRS="$ADDR" STUB_SYSTEMCTL_SINCE="ssh=946684800" STUB_SSHD_LISTEN="$ADDR:22 [::]:22" rr "yes\nok\n" "$ARC" services
 t_grep '^systemctl restart ssh$' "$CALLS" "services, ListenAddress local and config newer than sshd: ssh restarted"
-t_grep 'second session' "$OUT" "services, ssh restarted: second-session reminder"
+t_grep 'Open a NEW login now' "$OUT" "services, ssh restarted: the hold asks for a new login"
 t_eq "$(grep -m1 -E '^(systemctl restart ssh|ip )' "$CALLS" | cut -d' ' -f1)" "ip" \
   "services, ssh restarted: an address check precedes the restart"
 t_eq "$(grep -c '^ip ' "$CALLS")" "2" "services, ssh restarted: the address check runs in the preview and again before the restart"
@@ -751,11 +769,209 @@ t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "services, ip
 new_env svc-ssh
 rules 22
 ARC="$(fx_archive "$E/a")"
-STUB_SYSTEMCTL_DISABLED=ssh rr "yes\n" "$ARC" services
+STUB_SYSTEMCTL_DISABLED=ssh rr "yes\nok\n" "$ARC" services
 t_eq "$RC" "0" "services, ssh: exit 0"
 t_grep '^sshd -t$' "$CALLS" "services, ssh: sshd -t checked"
 t_grep '^systemctl enable --now ssh$' "$CALLS" "services, ssh: enabled and started"
-t_grep 'second session' "$OUT" "services, ssh: second-session reminder"
+t_grep 'ssh -o ControlMaster=no -o ControlPath=none <your ssh alias>' "$OUT" "services, ssh: the hold names a non-multiplexed login"
+t_grep 'services: new login confirmed' "$OUT" "services, ssh: ok confirms the login"
+t_grep 'services: done' "$OUT" "services, ssh: done"
+
+# --- ssh: the operator must still be able to log in under the restored config ---------
+
+SINCE="ssh=946684800"   # sshd started in 2000: its restored configuration is newer
+# ssh_env <name>: a target whose ssh needs a restart, ufw admitting port 22.
+ssh_env() {
+  new_env "$1"
+  rules 22
+  mkdir -p "$R/etc/ssh"
+  echo "Port 22" > "$R/etc/ssh/sshd_config"
+  ARC="$(fx_archive "$E/a")"
+}
+# no_ssh_restart <label>: ssh left alone, and the phase incomplete.
+no_ssh_restart() {
+  t_nogrep '^systemctl (enable|restart|start)[a-z -]* ssh$' "$CALLS" "$1: ssh not restarted"
+  t_grep 'services: incomplete: .*ssh not restarted' "$OUT" "$1: incomplete"
+}
+# ssh_restarted <label>
+ssh_restarted() { t_grep '^systemctl restart ssh$' "$CALLS" "$1: ssh restarted"; }
+
+ssh_env acc-ok
+STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+ssh_restarted "access, admitted"
+t_grep "^sshd -T -C user=alice,host=$CLIENT,addr=$CLIENT\$" "$CALLS" \
+  "access: sshd -T -C evaluates the operator's login from the client address"
+
+# AllowGroups naming a group alice is not in (accounts skips groups this host
+# lacks, so this is how a restore locks the operator out).
+ssh_env acc-allowgroups
+echo "allowgroups sshlogin" > "$E/extra"
+STUB_SSHD_EXTRA="$E/extra" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: allowgroups does not admit alice' "$OUT" "access, AllowGroups without her group: says why"
+no_ssh_restart "access, AllowGroups without her group"
+echo "allowgroups sshlogin alice" > "$E/extra"
+STUB_SSHD_EXTRA="$E/extra" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+ssh_restarted "access, AllowGroups naming her primary group"
+printf 'sshlogin:x:1500:zed,alice\n' >> "$R/etc/group"
+echo "allowgroups sshlogin" > "$E/extra"
+STUB_SSHD_EXTRA="$E/extra" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+ssh_restarted "access, AllowGroups naming a group that lists her"
+echo "denygroups sshl*" > "$E/extra"
+STUB_SSHD_EXTRA="$E/extra" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: denygroups refuses alice' "$OUT" "access, DenyGroups matching one of her groups: says why"
+no_ssh_restart "access, DenyGroups matching one of her groups"
+
+ssh_env acc-users
+echo "denyusers alice" > "$E/extra"
+STUB_SSHD_EXTRA="$E/extra" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: denyusers refuses alice' "$OUT" "access, DenyUsers names her: says why"
+no_ssh_restart "access, DenyUsers names her"
+printf 'allowusers bob\nallowusers al*\n' > "$E/extra"
+STUB_SSHD_EXTRA="$E/extra" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+ssh_restarted "access, AllowUsers glob admits her"
+echo "allowusers alice@*" > "$E/extra"
+STUB_SSHD_EXTRA="$E/extra" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep "warn: ssh left as it is: allowusers entry 'alice@\\*' cannot be checked here" "$OUT" \
+  "access, a user@host pattern: fails closed"
+no_ssh_restart "access, a user@host pattern"
+echo "allowusers [a]lice" > "$E/extra"
+STUB_SSHD_EXTRA="$E/extra" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+no_ssh_restart "access, a character class (sshd has none)"
+
+ssh_env acc-pubkey
+STUB_SSHD_PUBKEY=no STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: it would not accept a key login' "$OUT" "access, pubkeyauthentication no: says why"
+no_ssh_restart "access, pubkeyauthentication no"
+
+# The keys file: resolved for her, it must exist and hold a key line.
+ssh_env acc-keys
+STUB_SSHD_AKF=".ssh/none_here" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: no AuthorizedKeysFile it names for alice holds a key here' "$OUT" \
+  "access, keys file missing: says why"
+no_ssh_restart "access, keys file missing"
+STUB_SSHD_AKF="/etc/ssh/keys/%u" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+no_ssh_restart "access, an absolute keys path that is not there"
+STUB_SSHD_AKF="%h/.ssh/authorized_keys" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+ssh_restarted "access, %h expanded to her home"
+STUB_SSHD_AKF="/home/%u/.ssh/%k" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+no_ssh_restart "access, an unknown % token"
+printf '# only a comment\n' > "$R/home/alice/.ssh/authorized_keys"
+: > "$R/home/alice/.ssh/authorized_keys2"
+STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+no_ssh_restart "access, keys files without a key line"
+
+# A Match block that changes AllowUsers for the client's address: what
+# sshd -T -C reports for that address decides.
+ssh_env acc-match
+echo "allowusers bob" > "$E/match"
+STUB_SSHD_MATCH_ADDR="$CLIENT" STUB_SSHD_MATCH_FILE="$E/match" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: allowusers does not admit alice' "$OUT" "access, Match for her address: evaluated through -C"
+no_ssh_restart "access, Match for her address"
+STUB_SSHD_MATCH_ADDR="$(printf '2001:db8::%d' 99)" STUB_SSHD_MATCH_FILE="$E/match" STUB_SYSTEMCTL_SINCE=$SINCE \
+  rr "yes\nok\n" "$ARC" services
+ssh_restarted "access, Match for another address"
+
+# What cannot be evaluated fails closed.
+ssh_env acc-unknown
+RR_ARGS=(--client-addr "")
+STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+RR_ARGS=(--client-addr "$CLIENT")
+t_grep 'warn: ssh left as it is: no client address' "$OUT" "access, no client address: says why"
+no_ssh_restart "access, no client address"
+SUDO_USER="" STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: cannot tell which account you log in as' "$OUT" "access, no SUDO_USER: says why"
+no_ssh_restart "access, no SUDO_USER"
+STUB_SSHD_CFAIL=1 STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'warn: ssh left as it is: could not read its configuration for your login' "$OUT" "access, sshd -T -C fails: says why"
+no_ssh_restart "access, sshd -T -C fails"
+RR_ARGS=(--client-addr 'x;y')
+rr "yes\n" "$ARC" services
+RR_ARGS=(--client-addr "$CLIENT")
+t_eq "$RC" "1" "a --client-addr that is not an address: refused (exit 1)"
+t_grep 'is not an IP address' "$OUT" "a --client-addr that is not an address: says why"
+
+# --- the hold: a new login proven, or /etc/ssh put back ---------------------------------
+
+# etc restores /etc/ssh (and ufw rules that admit 22); services then restarts ssh.
+new_env hold --etc
+rules 22
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "hold: etc applied"
+t_grep 'archive' "$R/etc/ssh/sshd_config" "hold: etc restored sshd_config"
+ssh1="$(tree_state "$R/etc/ssh")"
+STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
+t_eq "$RC" "0" "hold, no ok: exit 0 (the run goes on)"
+t_grep 'restore run finished' "$OUT" "hold, no ok: the run reaches its normal end"
+t_grep 'services: no ok; putting ssh back' "$OUT" "hold, no ok: says it puts ssh back"
+t_grep '^  put back: etc/ssh/sshd_config$' "$OUT" "hold, no ok: sshd_config put back"
+t_grep '^  removed: etc/ssh/sshd_config\.d/x\.conf \(the restore created it\)$' "$OUT" "hold, no ok: a file the restore created is removed"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "hold, no ok: /etc/ssh identical to before the restore"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "2" "hold, no ok: ssh restarted again, on the pre-restore config"
+t_eq "$(grep -E '^(sshd -t|systemctl restart ssh)$' "$CALLS" | tail -2 | tr '\n' ,)" "sshd -t,systemctl restart ssh," \
+  "hold, no ok: sshd -t passes before that restart"
+t_grep 'services: incomplete: .*new login not confirmed, ssh put back' "$OUT" "hold, no ok: incomplete"
+t_nogrep "$FX_SENTINEL" "$OUT" "hold, no ok: no file contents"
+t_nogrep 'ufw disable' "$OUT" "hold, no ok: ufw was not restarted, so no ufw line"
+# ufw restarted as well: putting ssh back does not touch it, and says so.
+STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nno\n" "$ARC" services
+t_grep '^systemctl restart ufw$' "$CALLS" "hold, no ok, ufw too: ufw was restarted"
+t_grep 'services: /etc/ssh is as it was before the restore' "$OUT" "hold, no ok, ufw too: ssh put back"
+t_grep 'ufw disable' "$OUT" "hold, no ok, ufw too: says how to turn ufw off"
+
+# The same, answered ok: the restored configuration stays.
+new_env hold-ok --etc
+rules 22
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+ssh1="$(tree_state "$R/etc/ssh")"
+STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\nok\n" "$ARC" services
+t_grep 'services: new login confirmed' "$OUT" "hold, ok: confirmed"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh1" "hold, ok: /etc/ssh stays restored"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "1" "hold, ok: ssh restarted once"
+t_nogrep 'putting ssh back' "$OUT" "hold, ok: nothing put back"
+
+# No etc phase ever changed /etc/ssh: nothing to put back; the steps instead.
+ssh_env hold-nocopy
+STUB_SYSTEMCTL_DISABLED=ufw STUB_SYSTEMCTL_SINCE=$SINCE rr "yes\n" "$ARC" services
+t_grep 'no pre-restore copy of /etc/ssh was found' "$OUT" "hold, no copy: says so"
+t_grep 'sshd -T -C user=<you>' "$OUT" "hold, no copy: prints the recovery steps"
+t_grep 'ufw disable' "$OUT" "hold, no copy: ufw was restarted, so its recovery line too"
+t_eq "$(grep -c '^systemctl restart ssh$' "$CALLS")" "1" "hold, no copy: ssh not restarted again"
+t_grep 'services: incomplete: .*new login not confirmed, ssh NOT put back' "$OUT" "hold, no copy: incomplete"
+
+# The session hangs up during the hold (the lockout itself, most likely):
+# caught, and ssh is put back all the same.
+new_env hold-hup --etc
+rules 22
+ssh0="$(tree_state "$R/etc/ssh")"
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+ARC="$B/host/$FX_NAME"
+mkfifo "$E/fifo"
+exec 3<> "$E/fifo"
+printf 'yes\n' >&3
+set -m
+STUB_SYSTEMCTL_SINCE=$SINCE ROOT="$R" PATH="$BIN:$PATH" fakeroot -i "$E/fakeroot.state" -s "$E/fakeroot.state" -- \
+  bash -c 'echo $$ > "$0"; exec bash "$@"' "$E/pid" \
+  "$RUNNER" --root "$R" --backup-root "$B" "${RR_ARGS[@]}" "$ARC" services < "$E/fifo" > "$E/out" 2>&1 3>&- &
+bg=$!
+set +m
+for _ in $(seq 1 100); do grep -q 'type ok once' "$E/out" 2>/dev/null && break; sleep 0.1; done
+t_grep 'type ok once' "$E/out" "hold, hangup: the runner reached the hold"
+# A dropped session is a hangup signal and a terminal that is gone (reads
+# end): the signal, then the writer closed.
+kill -HUP "$(cat "$E/pid")" 2>/dev/null
+sleep 0.2
+exec 3>&-
+for _ in $(seq 1 100); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
+kill -KILL "$(cat "$E/pid")" 2>/dev/null
+wait "$bg"; RC=$?
+cat "$E/out" >> "$ALL"
+t_eq "$RC" "0" "hold, hangup: the run goes on to its end (exit 0, not 129)"
+t_grep 'hung up during the hold; putting ssh back' "$E/out" "hold, hangup: caught, ssh put back"
+t_eq "$(tree_state "$R/etc/ssh")" "$ssh0" "hold, hangup: /etc/ssh identical to before the restore"
 
 # --- a unit that does not come up fails the check; a missing one is listed -------------
 

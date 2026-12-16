@@ -17,6 +17,17 @@
 #                         also prints as "listenaddress <value>" lines
 #                         (default: none)
 #   STUB_SSHD_TFAIL       when set, `sshd -T` prints nothing and exits 255
+#   STUB_SSHD_CFAIL       the same, only for `sshd -T -C <spec>`
+#   STUB_SSHD_PUBKEY      `sshd -T` prints "pubkeyauthentication <this>",
+#                         default yes
+#   STUB_SSHD_AKF         `sshd -T` prints "authorizedkeysfile <this>",
+#                         default sshd's own (.ssh/authorized_keys
+#                         .ssh/authorized_keys2)
+#   STUB_SSHD_EXTRA       file whose lines `sshd -T` also prints (e.g.
+#                         "allowgroups sshlogin")
+#   STUB_SSHD_MATCH_ADDR  with STUB_SSHD_MATCH_FILE: `sshd -T -C <spec>` whose
+#                         spec holds addr=<this> also prints that file's lines
+#                         (what a Match Address block gives that client)
 #   STUB_SUDOCHK_PRE_RC   exit code of `visudo -cf <file>` (staged check), default 0
 #   STUB_SUDOCHK_POST_RC  exit code of `visudo -c` (post-write check), default 0
 #   STUB_OWNED            file of package-owned absolute paths, one per line,
@@ -168,8 +179,16 @@ case "$name" in
     case "$*" in
       *-T*)
         if [[ -n "${STUB_SSHD_TFAIL:-}" ]]; then exit 255; fi
+        if [[ -n "${STUB_SSHD_CFAIL:-}" && "$*" == *-C* ]]; then exit 255; fi
         echo "port ${STUB_SSHD_PORT:-22}"
         for a in ${STUB_SSHD_LISTEN:-}; do echo "listenaddress $a"; done
+        echo "pubkeyauthentication ${STUB_SSHD_PUBKEY:-yes}"
+        echo "authorizedkeysfile ${STUB_SSHD_AKF:-.ssh/authorized_keys .ssh/authorized_keys2}"
+        if [[ -n "${STUB_SSHD_EXTRA:-}" && -f "$STUB_SSHD_EXTRA" ]]; then cat "$STUB_SSHD_EXTRA"; fi
+        if [[ -n "${STUB_SSHD_MATCH_ADDR:-}" && -f "${STUB_SSHD_MATCH_FILE:-}" \
+              && ",$*," == *",addr=$STUB_SSHD_MATCH_ADDR,"* ]]; then
+          cat "$STUB_SSHD_MATCH_FILE"
+        fi
         exit 0 ;;
       *-t*-f*|*-f*-t*) exit "${STUB_SSHD_PRE_RC:-0}" ;;
       *-t*) exit "${STUB_SSHD_POST_RC:-0}" ;;

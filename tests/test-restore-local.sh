@@ -101,8 +101,8 @@ if [[ "$cmd" == "sudo bash ~/restore-runner.sh "* ]]; then
   fi
   rc="${STUB_RUN_RC:-0}"
   if [[ "$rc" == 0 || "$rc" == 2 ]]; then
-    arc="${cmd#sudo bash ~/restore-runner.sh ~/}"; arc="${arc%% *}"
-    rm -f -- "$FAKE_HOME/$arc"
+    re='~/([0-9]{8}-[0-9]{6}\.tar\.gz)( |$)'
+    [[ "$cmd" =~ $re ]] && rm -f -- "$FAKE_HOME/${BASH_REMATCH[1]}"
   fi
   exit "$rc"
 fi
@@ -284,7 +284,14 @@ mkdir -p "$LOCAL/archive/2026-12-01"
 cp -p "$LOCAL/$ARC" "$LOCAL/archive/2026-12-01/$ARC"
 run_script "archive/2026-12-01/$ARC" home etc
 t_eq "$RC" 0 "happy: exit 0"
-t_eq "$(cat "$STATE/run.log" 2>/dev/null)" "sudo bash ~/restore-runner.sh ~/$ARC etc home" "happy: run line"
+# The client address is the remote shell's to expand (sudo drops
+# SSH_CONNECTION): it must reach the host as the literal expansion.
+t_eq "$(cat "$STATE/run.log" 2>/dev/null)" 'sudo bash ~/restore-runner.sh --client-addr "${SSH_CONNECTION%% *}" ~/'"$ARC etc home" \
+  "happy: run line (client address left for the remote shell)"
+t_grep '^  ssh -o ControlMaster=no -o ControlPath=none fakehost$' "$T_TMP/out.txt" \
+  "happy: names the non-multiplexed login to open when services restarts ssh"
+t_eq "$(grep -n -E 'ControlMaster=no|starting the restore runner' "$T_TMP/out.txt" | cut -d: -f2- | sed -E 's/.*(ControlMaster=no|starting).*/\1/' | tr '\n' ,)" \
+  "ControlMaster=no,starting," "happy: ...before the session starts"
 t_eq "$(grep -c '' "$STATE/run.log" 2>/dev/null)" 1 "happy: one run session"
 t_grep "^600 $ARC $ARC_SUM\$" "$STATE/snapshot.log" "happy: archive in home at run time, 0600, intact"
 t_grep "^600 restore-runner.sh $RUNNER_SUM\$" "$STATE/snapshot.log" "happy: runner in home at run time, 0600, intact"
@@ -299,7 +306,7 @@ t_grep ' -t fakehost sudo bash' "$STATE/ssh.log" "happy: run line has a tty"
 reset_state
 run_script "$LOCAL/$ARC"
 t_eq "$RC" 0 "all phases: exit 0"
-t_eq "$(cat "$STATE/run.log" 2>/dev/null)" "sudo bash ~/restore-runner.sh ~/$ARC" "all phases: run line"
+t_eq "$(cat "$STATE/run.log" 2>/dev/null)" 'sudo bash ~/restore-runner.sh --client-addr "${SSH_CONNECTION%% *}" ~/'"$ARC" "all phases: run line"
 
 # --- checksum mismatch --------------------------------------------------------------
 
@@ -352,7 +359,7 @@ rm -f "$STATE/dropped" "$STATE/run.log"
 printf 'stale\n' > "$FAKE_HOME/$ARC.part"
 run_script "$ARC" etc home
 t_eq "$RC" 0 "re-run: exit 0"
-t_eq "$(cat "$STATE/run.log" 2>/dev/null)" "sudo bash ~/restore-runner.sh ~/$ARC etc home" "re-run: run line"
+t_eq "$(cat "$STATE/run.log" 2>/dev/null)" 'sudo bash ~/restore-runner.sh --client-addr "${SSH_CONNECTION%% *}" ~/'"$ARC etc home" "re-run: run line"
 t_grep "^600 $ARC $ARC_SUM\$" "$STATE/snapshot.log" "re-run: fresh archive at run time"
 t_eq "$(home_listing)" "" "re-run: home empty afterwards"
 t_nogrep 'WARNING' "$T_TMP/err.txt" "re-run: no leftover warning"
