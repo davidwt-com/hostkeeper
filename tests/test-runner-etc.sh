@@ -146,7 +146,9 @@ t_grep 'archive' "$R/etc/ssh/sshd_config" "restored: sshd_config"
 t_file "$R/etc/ssh/sshd_config.d/x.conf" "restored: sshd_config.d/x.conf"
 t_grep 'ARCHIVE HOST PRIVATE KEY' "$R/etc/ssh/ssh_host_ed25519_key" "restored: ssh host key"
 t_eq "$(fr_stat %a "$R/etc/ssh/ssh_host_ed25519_key")" "600" "restored: ssh host key mode 600"
-t_file "$R/etc/ufw/user.rules" "restored: ufw/user.rules"
+t_file "$R/etc/ufw/user.rules" "restored: ufw/user.rules (its rules admit the ssh port)"
+t_file "$R/etc/ufw/user6.rules" "restored: ufw/user6.rules"
+t_nogrep 'incomplete' "$OUT" "etc: ufw rules that admit ssh are not refused"
 t_file "$R/etc/fail2ban/jail.local" "restored: fail2ban/jail.local"
 t_grep 'archive release' "$R/etc/fail2ban/jail.conf" "normal mode: package-owned jail.conf restored too"
 t_file "$R/etc/sudoers.d/90-test" "restored: sudoers.d/90-test"
@@ -173,7 +175,8 @@ t_nofile "$R/etc/systemd/system/multi-user.target.wants" "unit: .wants links not
 t_grep '^systemctl restart docker$' "$CALLS" "docker: daemon.json changed, docker restarted"
 t_file "$R/etc/docker/daemon.json" "docker: daemon.json restored"
 
-t_grep 'open a second session' "$OUT" "ssh: second-session reminder"
+t_nogrep 'open a second session' "$OUT" "ssh: no login reminder at etc time (sshd is not restarted here)"
+t_grep 'services phase restarts sshd' "$OUT" "ssh: says the login check comes with the services phase"
 t_grep '^ *ssh-keygen -R <host>$' "$OUT" "ssh: known_hosts instruction printed"
 t_nogrep '^ssh-keygen' "$CALLS" "ssh: ssh-keygen never run"
 
@@ -206,6 +209,53 @@ t_grep 'docker is not running' "$OUT" "no docker: says daemon.json waits for doc
 t_file "$R/etc/docker/daemon.json" "no docker: daemon.json stays applied"
 t_grep 'archive' "$R/etc/ssh/sshd_config" "no docker: the rest stays applied"
 t_nogrep 'rolled back' "$OUT" "no docker: nothing rolled back"
+
+# --- ufw: restored rules that would not admit ssh are not written ---------------------
+#
+# Written to disk, they would be loaded by a reboot or a ufw reload before the
+# services phase checks them: the etc phase evaluates the same gate first.
+
+# sshd listens on 2222 here; the archive's rules admit only 22.
+new_env ufw-deny
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 rr "yes\n" "$ARC" etc
+t_eq "$RC" "0" "ufw gate fails: exit 0 (the rest applied)"
+t_grep 'warn: ufw rules do not allow ssh port 2222' "$OUT" "ufw gate fails: the gate's warning"
+t_grep '^  refused: etc/ufw/user\.rules \(' "$OUT" "ufw gate fails: user.rules listed as refused"
+t_grep '^  refused: etc/ufw/user6\.rules \(' "$OUT" "ufw gate fails: user6.rules listed as refused"
+t_nogrep '^  [>c.][^ ]* etc/ufw' "$OUT" "ufw gate fails: no ufw path in the itemized changes"
+t_nofile "$R/etc/ufw" "ufw gate fails: nothing written under etc/ufw"
+t_grep 'archive' "$R/etc/ssh/sshd_config" "ufw gate fails: the rest of etc is restored"
+t_grep '^etc: incomplete: ufw config not restored' "$OUT" "ufw gate fails: incomplete"
+t_nogrep "$FX_SENTINEL" "$OUT" "ufw gate fails: no file contents"
+
+# The restored sshd_config moves sshd to 2222 (it listens on 22 now): the
+# rules must admit the staged port too, as sshd would after a reboot.
+new_env ufw-staged-port
+mkdir -p "$E/ov/etc/ssh"
+printf 'Port 2222\n' > "$E/ov/etc/ssh/sshd_config"
+ARC="$(fx_archive "$E/a" --etc --overlay "$E/ov")"
+rr "yes\n" "$ARC" etc
+t_grep 'warn: ufw rules do not allow ssh port 2222' "$OUT" "ufw gate, staged port: the staged sshd_config's port counts"
+t_nofile "$R/etc/ufw/user.rules" "ufw gate, staged port: user.rules not written"
+
+# ufw files that are already as the archive has them change nothing: no gate,
+# so a host whose own rules the gate would not accept does not stay incomplete.
+new_env ufw-same
+ARC="$(fx_archive "$E/a" --etc)"
+rr "yes\n" "$ARC" etc
+t_file "$R/etc/ufw/user.rules" "ufw unchanged: first run restores the rules (they admit 22)"
+ARC="$B/host/$FX_NAME"
+STUB_SS_PORTS=2222 STUB_SSHD_PORT=2222 rr "yes\n" "$ARC" etc
+t_nogrep 'warn: ufw' "$OUT" "ufw unchanged: the gate is not run"
+t_nogrep 'incomplete' "$OUT" "ufw unchanged: not incomplete"
+
+# The ports cannot be determined: refused (fails closed).
+new_env ufw-noports
+ARC="$(fx_archive "$E/a" --etc)"
+STUB_SS_FAIL=1 rr "yes\n" "$ARC" etc
+t_grep 'could not tell which ports sshd uses' "$OUT" "ufw gate, ports unknown: says so"
+t_nofile "$R/etc/ufw" "ufw gate, ports unknown: nothing written under etc/ufw"
 
 # --- dpkg cannot answer: refuse before any write ------------------------------------
 

@@ -2030,6 +2030,8 @@ RR_ETC_ALLOW=(
   sysctl.d/ security/limits.d/ modprobe.d/ apparmor.d/local/
 )
 RR_ETC_REVIEW=()     # package-owned paths that differ: not copied, listed
+RR_ETC_UFW_REFUSED=()  # ufw paths not restored: their rules would not admit ssh
+RR_ETC_UFW_MSG=()    # the ufw gate's warning lines, for the preview
 RR_ETC_UNITS=()      # units this run's after step enabled (for rr_etc_rolledback;
                      # services recomputes its own list, as it may run later)
 RR_ETC_RELOADED=0    # the after step ran daemon-reload
@@ -2134,6 +2136,35 @@ rr_etc_list() {
     keep+=("$p")
   done < <(rr_etc_candidates | LC_ALL=C sort -zu)
 
+  # Firewall config is loaded by a reboot or a ufw reload, long before the
+  # services phase gates ufw's restart: so when this phase would change it,
+  # the same gate is run here first, against the rules as they would be
+  # after the apply (rr_etc_ufw_ok). If it fails, every ufw path is left out
+  # (listed by rr_etc_preview), and the phase is incomplete; nothing of ufw
+  # is written. Unchanged ufw files are not gated: copying them changes
+  # nothing, and a host whose own rules the gate cannot vouch for (a source-
+  # restricted ssh rule) would otherwise never finish this phase.
+  RR_ETC_UFW_REFUSED=() RR_ETC_UFW_MSG=()
+  local ufwchg=0
+  local -a rest=()
+  for p in "${keep[@]}"; do
+    if [[ "$p" == etc/ufw || "$p" == etc/ufw/* || "$p" == etc/default/ufw ]] \
+       && [[ ! -d "$STAGE/$p" || -L "$STAGE/$p" ]] && ! rr_etc_same "$p"; then
+      ufwchg=1
+    fi
+  done
+  if (( ufwchg == 1 )) && ! rr_etc_ufw_ok "${keep[@]}"; then
+    for p in "${keep[@]}"; do
+      if [[ "$p" == etc/ufw || "$p" == etc/ufw/* || "$p" == etc/default/ufw ]]; then
+        RR_ETC_UFW_REFUSED+=("$p")
+      else
+        rest+=("$p")
+      fi
+    done
+    keep=("${rest[@]}")
+    RR_INCOMPLETE="ufw config not restored (its rules would not admit ssh)"
+  fi
+
   for p in "${keep[@]}"; do
     seen[$p]=1
     a="${p%/*}"
@@ -2148,12 +2179,68 @@ rr_etc_list() {
   printf '%s\0' "${!seen[@]}" | LC_ALL=C sort -z
 }
 
+# rr_etc_staged_ports <rel>...: the ports the staged sshd configuration among
+# these paths names (Port, and the port of a ListenAddress), one per line. It
+# is not live until sshd restarts, so `sshd -T` cannot see it; read here
+# (never printed) so the ufw gate also covers where sshd listens after the
+# next restart or reboot.
+rr_etc_staged_ports() {
+  local p
+  local -a files=()
+  for p in "$@"; do
+    case "$p" in
+      etc/ssh/sshd_config|etc/ssh/sshd_config.d/*.conf)
+        if [[ -f "$STAGE/$p" && ! -L "$STAGE/$p" ]]; then files+=("$STAGE/$p"); fi ;;
+    esac
+  done
+  [[ ${#files[@]} -gt 0 ]] || return 0
+  awk '
+    { sub(/#.*/, ""); n = split($0, w, /[ \t=]+/); i = (w[1] == "") ? 2 : 1 }
+    tolower(w[i]) == "port" && w[i + 1] ~ /^[0-9]+$/ { print w[i + 1] }
+    tolower(w[i]) == "listenaddress" && (w[i + 1] ~ /^\[.*\]:[0-9]+$/ || w[i + 1] ~ /^[^:]*:[0-9]+$/) {
+      k = split(w[i + 1], a, ":"); print a[k] }' "${files[@]}"
+}
+
+# rr_etc_ufw_ok <rel>...: 0 when rr_ufw_gate passes on the ufw rules as they
+# would be once these paths are restored: a view under $WORK holding, for
+# each file the gate reads, the staged copy when it is among the paths, else
+# the host's own (if any). The ssh ports are those rr_ssh_ports finds plus
+# the staged configuration's (rr_etc_staged_ports). The gate's warning lines
+# go to RR_ETC_UFW_MSG.
+rr_etc_ufw_ok() {
+  local view="$WORK/ufw-view" p n src out extra rc=0
+  local -A k=()
+  for p in "$@"; do k[$p]=1; done
+  rm -rf -- "$view"
+  mkdir -p -- "$view/etc/ufw" "$view/etc/default" || return 1
+  for n in etc/ufw/user.rules etc/ufw/user6.rules etc/ufw/before.rules etc/ufw/after.rules \
+           etc/ufw/before6.rules etc/ufw/after6.rules etc/default/ufw; do
+    if [[ -n "${k[$n]:-}" ]]; then src="$STAGE/$n"; else src="${ROOT%/}/$n"; fi
+    if [[ -e "$src" || -L "$src" ]]; then cp -a -- "$src" "$view/$n" || return 1; fi
+  done
+  extra="$(rr_etc_staged_ports "$@")"
+  out="$(RR_UFW_BASE="$view" RR_SSH_EXTRA_PORTS="$extra" rr_ufw_gate)" || rc=1
+  mapfile -t RR_ETC_UFW_MSG < <(printf '%s\n' "$out" | grep -E '^  warn:' || true)
+  rm -rf -- "$view"
+  return $rc
+}
+
 # rr_etc_preview: after the itemized changes, two path lists that are not
 # changes (not counted): package-owned files left for review by hand, and
 # every other staged /etc path that differs from the host and is not
 # restored. Paths only; rsync escapes odd names, and so does rr_log_name.
 rr_etc_preview() {
   local p excl all rest
+  if [[ ${#RR_ETC_UFW_REFUSED[@]} -gt 0 ]]; then
+    for p in "${RR_ETC_UFW_MSG[@]}"; do echo "$p"; done
+    echo "  ufw: the archive's firewall config would not admit every ssh port (above). On disk,"
+    echo "       a reboot or a ufw reload would load it before the services phase checks it, so"
+    echo "       none of it is restored and this host's own stays. Restore it by hand once it"
+    echo "       admits every ssh port:"
+    for p in "${RR_ETC_UFW_REFUSED[@]}"; do
+      echo "  refused: $(rr_log_name "$p") (its ufw rules would not admit ssh)"
+    done
+  fi
   if [[ ${#RR_ETC_REVIEW[@]} -gt 0 ]]; then
     echo "  review by hand: package-owned on this host and different in the archive; not copied"
     for p in "${RR_ETC_REVIEW[@]}"; do echo "    $(rr_log_name "$p")"; done
@@ -2162,7 +2249,8 @@ rr_etc_preview() {
   excl="$(mktemp "$WORK/etc.excl.XXXXXX")" || return 1
   all="$(mktemp "$WORK/etc.all.XXXXXX")" || return 1
   rest="$(mktemp "$WORK/etc.rest.XXXXXX")" || return 1
-  { cat -- "$RR_LIST"; if [[ ${#RR_ETC_REVIEW[@]} -gt 0 ]]; then printf '%s\0' "${RR_ETC_REVIEW[@]}"; fi; } \
+  { cat -- "$RR_LIST"; if [[ ${#RR_ETC_REVIEW[@]} -gt 0 ]]; then printf '%s\0' "${RR_ETC_REVIEW[@]}"; fi
+    if [[ ${#RR_ETC_UFW_REFUSED[@]} -gt 0 ]]; then printf '%s\0' "${RR_ETC_UFW_REFUSED[@]}"; fi; } \
     | LC_ALL=C sort -zu > "$excl" || return 1
   (cd "$STAGE" && find etc -print0) | LC_ALL=C sort -zu > "$all" || return 1
   LC_ALL=C comm -z -23 -- "$all" "$excl" > "$rest" || return 1
@@ -2254,7 +2342,8 @@ rr_etc_log_new() {
 
 # rr_etc_after: reload systemd if units were restored, enable the restored
 # units the archive had a *.wants/ link for, restart docker if daemon.json
-# changed and docker is running, then remind the operator about SSH.
+# changed and docker is running, then tell the operator about SSH (the login
+# check itself comes when services restarts sshd: rr_services_hold).
 # "Changed" and "written" are read from the apply log, not the preview. A
 # failure makes the engine roll
 # the phase back (the links enable created are logged, so they go too).
@@ -2313,8 +2402,8 @@ rr_etc_after() {
   fi
 
   if grep -q -E '^\S+ etc/ssh/' "$log" 2> /dev/null; then
-    echo "etc: files under /etc/ssh changed (sshd -t passed). Before closing this"
-    echo "     session, open a second session and log in with it."
+    echo "etc: files under /etc/ssh changed (sshd -t passed). sshd is not restarted here:"
+    echo "     the services phase restarts sshd, then waits until you have logged in anew."
     if grep -q -E '^>f\S* etc/ssh/ssh_host_' "$log" 2> /dev/null; then
       echo "etc: the old SSH host keys are back, so the known_hosts entry your"
       echo "     workstation accepted for the fresh box no longer matches. Run this on"
@@ -3119,7 +3208,9 @@ rr_svc_units() {
 # restored configuration names (`sshd -T`: the port lines, and the port of
 # each listenaddress line, which overrides Port). Status 1, with nothing
 # printed, when either set cannot be determined (a command fails, or names
-# no port): the caller then must not touch the firewall.
+# no port): the caller then must not touch the firewall. RR_SSH_EXTRA_PORTS
+# (one per line) adds ports to the union: the etc phase's, from the staged
+# sshd configuration that is not live yet.
 rr_ssh_ports() {
   local now conf
   now="$(ss -Hltnp 2> /dev/null)" || return 1
@@ -3129,13 +3220,17 @@ rr_ssh_ports() {
     $1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }
     $1 == "listenaddress" && ($2 ~ /^\[.*\]:[0-9]+$/ || $2 ~ /^[^:]*:[0-9]+$/) { n = split($2, a, ":"); print a[n] }')"
   [[ -n "$now" && -n "$conf" ]] || return 1
-  printf '%s\n%s\n' "$now" "$conf" | sort -un
+  printf '%s\n%s\n%s\n' "$now" "$conf" "${RR_SSH_EXTRA_PORTS:-}" | grep -E '^[0-9]+$' | sort -un
 }
+
+# RR_UFW_BASE: where rr_ufw_v6, rr_ufw_allows and rr_ufw_limited read etc/ufw
+# and etc/default/ufw from: unset, the target (ROOT); the etc phase points it
+# at a view of the rules as they would be after its apply (rr_etc_ufw_ok).
 
 # rr_ufw_v6: 0 when ufw also loads IPv6 rules: unless the host's (restored)
 # etc/default/ufw says IPV6=no, as ufw's own default is yes.
 rr_ufw_v6() {
-  local f="${ROOT%/}/etc/default/ufw" v
+  local f="${RR_UFW_BASE:-${ROOT%/}}/etc/default/ufw" v
   [[ -f "$f" ]] || return 0
   v="$(awk -F= '/^[[:space:]]*IPV6[[:space:]]*=/ { v = $2 } END { print v }' "$f" | tr -d "\"' \t" | tr 'A-Z' 'a-z')"
   [[ "$v" != no ]]
@@ -3173,7 +3268,7 @@ rr_ufw_v6() {
 # that is a symlink blocks too.
 RR_UFW_NOT_TCP="udp udplite icmp ipv6-icmp icmpv6 sctp dccp esp ah gre 17 1 58 132 33 50 51 47 136"
 rr_ufw_allows() {
-  local d="${ROOT%/}/etc/ufw" f="${ROOT%/}/etc/ufw/$1" v="" x
+  local d="${RR_UFW_BASE:-${ROOT%/}}/etc/ufw" f="${RR_UFW_BASE:-${ROOT%/}}/etc/ufw/$1" v="" x
   [[ -f "$f" && ! -L "$f" ]] || return 1
   if [[ "$1" == user6.rules ]]; then v=6; fi
   local -a around=()
@@ -3263,7 +3358,7 @@ rr_ufw_allows() {
 # ufw's limit rule for the port (a jump to <prefix>-user-limit-accept). Only
 # chooses the wording of rr_ufw_gate's warning; it admits nothing.
 rr_ufw_limited() {
-  local f="${ROOT%/}/etc/ufw/$1"
+  local f="${RR_UFW_BASE:-${ROOT%/}}/etc/ufw/$1"
   [[ -f "$f" && ! -L "$f" ]] || return 1
   awk -v chain="$2-user-input" -v lacc="$2-user-limit-accept" -v port="$3" '
     ($1 == "-A" || $1 == "--append") && $2 == chain {

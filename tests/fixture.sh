@@ -170,6 +170,7 @@ _fx_etc_archive() {
   _fx_file "$s/etc/ssh/ssh_host_ed25519_key" 600 'ARCHIVE HOST PRIVATE KEY'
   _fx_file "$s/etc/ssh/ssh_host_ed25519_key.pub" 644 'ssh-ed25519 ARCHIVEHOSTKEY root@oldbox'
   _fx_file "$s/etc/ufw/user.rules" 640 '-A ufw-user-input -p tcp --dport 22 -j ACCEPT'
+  _fx_file "$s/etc/ufw/user6.rules" 640 '-A ufw6-user-input -p tcp --dport 22 -j ACCEPT'
   _fx_file "$s/etc/fail2ban/jail.local" 644 '[sshd] enabled = true'
   _fx_file "$s/etc/fail2ban/jail.conf" 644 'packaged jail.conf, archive release'
   _fx_file "$s/etc/sudoers.d/90-test" 440 'alice ALL=(ALL) ALL'

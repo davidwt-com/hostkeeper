@@ -261,11 +261,18 @@ case_main() {
   t_grep '^cron: already done$' "$OUT" "cron re-run: already done"
 
   # etc with a valid configuration: real sshd -t and sudoers checks pass.
+  # No sshd listens in this container, so the ssh ports cannot be told and
+  # the ufw gate fails closed: the archive's ufw config is refused, the
+  # container's own stays, and the phase is incomplete (the real-root proof
+  # of the refusal path; the pass path is unit-tested).
   m="$(sum_of /etc/fstab) $(sum_of /etc/passwd) $(sum_of /etc/group)"
+  ufw0="$(manifest /etc/ufw)"
   rr "yes\n" "$ARC" etc
   t_rc 0 "etc: exit 0"
   t_grep '^etc: check ok$' "$OUT" "etc: the real post-write checks pass"
-  t_grep '^etc: done' "$OUT" "etc: done"
+  t_grep '^etc: incomplete: ufw config not restored' "$OUT" "etc: incomplete, the ufw config refused (no sshd port to admit)"
+  t_grep '^  refused: etc/ufw/user\.rules ' "$OUT" "etc: user.rules listed as refused"
+  t_eq "$(manifest /etc/ufw)" "$ufw0" "etc: /etc/ufw identical (paths, modes, owners, checksums)"
   sshd -t > /dev/null 2>&1
   t_eq "$?" "0" "etc: sshd -t passes on the restored config"
   visudo -c > /dev/null 2>&1
@@ -278,7 +285,7 @@ case_main() {
   t_eq "$(sum_of /etc/fstab) $(sum_of /etc/passwd) $(sum_of /etc/group)" "$m" \
     "etc: fstab and the account files are not restored as files"
   rr "" "$ARC" etc
-  t_grep '^etc: already done$' "$OUT" "etc re-run: already done"
+  t_grep '^etc: incomplete: ufw config not restored .*nothing else to change$' "$OUT" "etc re-run: nothing else to change, still incomplete"
 
   # home, check forced to fail: /home is exactly as before.
   before="$(manifest /home)"
