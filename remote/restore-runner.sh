@@ -569,10 +569,13 @@ rr_run_phase() {
     echo "stopping: later phases were not offered" >&2
     exit 2
   fi
+  # A phase that wrote no files (services) has no backup directory to name.
+  local kept=""
+  if [[ -d "$PRE_DIR/$phase" ]]; then kept=" (overwritten files kept under $PRE_DIR/$phase/)"; fi
   if [[ -n "$RR_INCOMPLETE" ]]; then
-    echo "$phase: incomplete: $RR_INCOMPLETE (refused above); the rest applied (overwritten files kept under $PRE_DIR/$phase/)"
+    echo "$phase: incomplete: $RR_INCOMPLETE (refused above); the rest applied$kept"
   else
-    echo "$phase: done (overwritten files kept under $PRE_DIR/$phase/)"
+    echo "$phase: done$kept"
   fi
 }
 
@@ -2023,6 +2026,31 @@ rr_etc_links() {
   find "$d" -mindepth 1 -printf '%y%P\0' | LC_ALL=C sort -z
 }
 
+# RR_UNIT_RE: a plain unit name as the etc and services phases accept it.
+RR_UNIT_RE='^[A-Za-z0-9_:.\\@][A-Za-z0-9_:.\\@-]*\.(service|timer)$'
+
+# rr_units_wanted <unit-file>...: the units among these restored unit files
+# that the archive had a *.wants/ link for, one name per line. A wants link
+# names the unit to enable: the unit itself, or an instance (name@inst.service)
+# of a restored template (name@.service).
+rr_units_wanted() {
+  local w n u
+  local -a out=()
+  for w in "$STAGE"/etc/systemd/system/*.wants/*; do
+    [[ -e "$w" || -L "$w" ]] || continue
+    n="${w##*/}"
+    [[ "$n" =~ $RR_UNIT_RE ]] || continue
+    for u in "$@"; do
+      if [[ "$n" == "$u" || ( "$u" == *@.* && "$n" == "${u%%@*}@"?*".${u##*.}" ) ]]; then
+        if [[ " ${out[*]} " != *" $n "* ]]; then out+=("$n"); fi
+        break
+      fi
+    done
+  done
+  if [[ ${#out[@]} -gt 0 ]]; then printf '%s\n' "${out[@]}"; fi
+  return 0
+}
+
 # rr_etc_log_new <before-file>: log every entry systemctl enable created since
 # the snapshot as created, so rr_rollback removes it.
 rr_etc_log_new() {
@@ -2044,7 +2072,7 @@ rr_etc_log_new() {
 # failure makes the engine roll
 # the phase back (the links enable created are logged, so they go too).
 rr_etc_after() {
-  local log="$PRE_DIR/etc.log" p n u w snap rc=0
+  local log="$PRE_DIR/etc.log" p n snap rc=0
   local -a units=() enable=()
   RR_ETC_UNITS=() RR_ETC_RELOADED=0 RR_ETC_DOCKER=0
   while IFS= read -r -d '' p; do
@@ -2059,21 +2087,7 @@ rr_etc_after() {
     fi
   fi
 
-  # A wants link names the unit to enable: the unit itself, or an instance
-  # (name@inst.service) of a restored template (name@.service).
-  if [[ ${#units[@]} -gt 0 ]]; then
-    for w in "$STAGE"/etc/systemd/system/*.wants/*; do
-      [[ -e "$w" || -L "$w" ]] || continue
-      n="${w##*/}"
-      [[ "$n" =~ ^[A-Za-z0-9_:.\\@][A-Za-z0-9_:.\\@-]*\.(service|timer)$ ]] || continue
-      for u in "${units[@]}"; do
-        if [[ "$n" == "$u" || ( "$u" == *@.* && "$n" == "${u%%@*}@"?*".${u##*.}" ) ]]; then
-          if [[ " ${enable[*]} " != *" $n "* ]]; then enable+=("$n"); fi
-          break
-        fi
-      done
-    done
-  fi
+  if [[ ${#units[@]} -gt 0 ]]; then mapfile -t enable < <(rr_units_wanted "${units[@]}"); fi
   if [[ ${#enable[@]} -gt 0 ]]; then
     snap="$(mktemp "$WORK/etc.links.XXXXXX")" || return 1
     rr_etc_links > "$snap"
@@ -2143,6 +2157,705 @@ rr_etc_rolledback() {
 
 rr_phase_etc() { rr_run_phase etc; }
 
+# --- projects ----------------------------------------------------------------
+#
+# Each compose project's newest archive, nested in the host archive by
+# host-backup, holds what the wrapper's compose-backup took: each named
+# volume's mountpoint (.../volumes/<name>/_data) and the project's files
+# (compose and env files, bind-mounted config under the project directory),
+# all as absolute paths with the leading / stripped. A volume is restored
+# into the mountpoint docker reports for a volume of that name, made with
+# docker volume create (never by hand); every other path goes back where it
+# was. The engine's own list copies from the staging root, which these are
+# not under, so the preview and apply hooks call rr_preview and rr_apply once
+# per destination (the project files, then each volume): backups, the log and
+# the rollback are the engine's own. Rollback also removes the volumes this
+# run created ($PRE_DIR/projects.volumes, see rr_projects_rolledback).
+
+# Where the OLD host's wrapper kept its per-project archives (its BACKUP_ROOT,
+# which host-backup archived as is): a path inside the host archive, not this
+# run's --backup-root.
+RR_PROJ_DIR=var/backups/hostkeeper
+# Names from the archive are untrusted: only a project name matching this
+# becomes a file name here, and only a volume name matching docker's own rule
+# for volume names reaches docker.
+RR_PROJ_NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]*$'
+RR_VOL_NAME_RE='^[a-zA-Z0-9][a-zA-Z0-9_.-]+$'
+# The wrapper's own directories beside the projects: never a project.
+RR_PROJ_RESERVED=(host restore pre-restore)
+RR_COMPOSE_FILES=(docker-compose.yml docker-compose.yaml compose.yml compose.yaml)
+
+RR_PROJ=()          # valid project names with an archive, in order
+RR_PROJ_NOTES=()    # refusal and note lines for the preview
+RR_PROJ_REFUSED=0   # project directories not restored
+RR_VOL=()           # volumes to restore (valid names, each once), in order
+RR_VOL_OK=()        # those the preview did not refuse
+RR_VOL_DONE=()      # those the apply restored
+RR_VOL_REFUSED=0    # volumes not restored
+RR_DOCKER=""        # "" (no volumes), active, or inactive (started on yes)
+
+# rr_projects_find: RR_PROJ and RR_PROJ_ARC[<proj>], the newest archive (by
+# its timestamp name) in each $STAGE/$RR_PROJ_DIR/<proj>/. A directory with an
+# invalid name, or with no archive, is noted and counted as refused.
+rr_projects_find() {
+  local base="$STAGE/$RR_PROJ_DIR" p a r newest
+  declare -gA RR_PROJ_ARC=()
+  RR_PROJ=() RR_PROJ_NOTES=() RR_PROJ_REFUSED=0
+  [[ -d "$base" && ! -L "$base" ]] || return 0
+  while IFS= read -r -d '' p; do
+    for r in "${RR_PROJ_RESERVED[@]}"; do
+      if [[ "$p" == "$r" ]]; then continue 2; fi
+    done
+    if [[ ! "$p" =~ $RR_PROJ_NAME_RE ]]; then
+      RR_PROJ_NOTES+=("  refused: project directory $(rr_log_name "$p"): not a valid project name; not restored")
+      RR_PROJ_REFUSED=$((RR_PROJ_REFUSED + 1))
+      continue
+    fi
+    newest=""
+    for a in "$base/$p"/*.tar.gz; do
+      if [[ "${a##*/}" =~ ^[0-9]{8}-[0-9]{6}\.tar\.gz$ && -f "$a" && ! -L "$a" ]]; then newest=$a; fi
+    done
+    if [[ -z "$newest" ]]; then
+      RR_PROJ_NOTES+=("  refused: project $p: no archive for it in the host archive; not restored")
+      RR_PROJ_REFUSED=$((RR_PROJ_REFUSED + 1))
+      continue
+    fi
+    RR_PROJ+=("$p")
+    RR_PROJ_ARC[$p]=$newest
+  done < <(cd "$base" && find . -mindepth 1 -maxdepth 1 -type d -printf '%P\0' | LC_ALL=C sort -z)
+}
+
+# rr_projects_members <archive>: the archive's member names, NUL-separated,
+# exactly (tar escapes odd bytes in its listing; decoded here), without a
+# trailing / or leading ./ and never "." itself.
+rr_projects_members() {
+  LC_ALL=C tar -tzf "$1" --quoting-style=escape | perl -ne '
+    BEGIN { %m = (n => "\n", t => "\t", r => "\r", a => "\a", b => "\b", f => "\f", v => "\013") }
+    chomp;
+    s{\\([0-7]{3}|.)}{ length($1) == 3 ? chr(oct $1) : exists $m{$1} ? $m{$1} : $1 }ge;
+    s{/+$}{}; s{^(\./)+}{};
+    print "$_\0" if length && $_ ne ".";'
+}
+
+# rr_projects_sort <proj>: sort the extracted project's members into
+#   $WORK/proj.<proj>.vols   NUL records "<dir>\0<name>\0": every directory
+#                            matching .../volumes/<name>/_data (the leftmost
+#                            match, so volume data that itself holds such a
+#                            path stays data), whatever data root it had;
+#   $WORK/proj.<proj>.vol.<i>  the members under the i-th one, relative to it
+#                            ("." for the directory itself, so the volume
+#                            root gets its archived owner and mode);
+#   $WORK/proj.<proj>.files  every other member, restored to $ROOT. Nothing
+#                            at or under a volume's .../volumes/<name> is in
+#                            it (docker makes that). The members' parents
+#                            that are not members themselves (root/,
+#                            root/app/ ...) are added only when missing on
+#                            the target, or a symlink there (so the engine's
+#                            check refuses it): listed, the one rsync creates
+#                            is logged and so removed by a rollback, and it
+#                            gets the 0755 extraction gave it. One that exists
+#                            keeps its mode: its staged copy carries nothing.
+# Only members that exist in staging are listed (tar skips unsafe names), and
+# a path an earlier project already lists is left to that one ($WORK/
+# proj.claimed), so that no path is written twice in a phase.
+rr_projects_sort() {
+  local p=$1
+  RR_X="$STAGE/.projects/$p" RR_T="${ROOT%/}" RR_W="$WORK/proj.$p" RR_C="$WORK/proj.claimed" perl -0 -e '
+    my ($x, $t, $w, $cf) = @ENV{qw(RR_X RR_T RR_W RR_C)};
+    my (@m, %mem, %vol, @vols, %claimed);
+    while (defined(my $n = <STDIN>)) { chomp $n; next if $mem{$n}++; push @m, $n }
+    if (open(my $c, "<", $cf)) { local $/ = "\0"; while (my $n = <$c>) { chomp $n; $claimed{$n} = 1 } }
+    my $exists = sub { -e "$x/$_[0]" || -l "$x/$_[0]" };
+    for my $n (@m) {
+      next unless $n =~ m{^((?:.*?/)??volumes/([^/]+)/_data)(?:/|$)}s;
+      my ($d, $name) = ($1, $2);
+      next if exists $vol{$d};
+      next unless -d "$x/$d" && !-l "$x/$d";
+      $vol{$d} = { name => $name, top => ($d =~ s{/_data$}{}r), list => [] };
+      push @vols, $d;
+    }
+    my @files;
+    MEMBER: for my $n (@m) {
+      next unless $exists->($n);
+      for my $d (@vols) {
+        if ($n eq $d) { push @{$vol{$d}{list}}, "."; next MEMBER }
+        if (index($n, "$d/") == 0) { push @{$vol{$d}{list}}, substr($n, length($d) + 1); next MEMBER }
+        my $top = $vol{$d}{top};
+        next MEMBER if $n eq $top || index($n, "$top/") == 0;
+      }
+      push @files, $n;
+    }
+    my %keep;
+    for my $n (@files) {
+      next if $claimed{$n};
+      $keep{$n} = 1;
+      my @c = split m{/}, $n;
+      for my $i (0 .. $#c - 1) {
+        my $a = join "/", @c[0 .. $i];
+        next if $mem{$a} || $keep{$a};
+        next unless -d "$x/$a" && !-l "$x/$a";
+        $keep{$a} = 1 if -l "$t/$a" || !-e "$t/$a";
+      }
+    }
+    open(my $f, ">", "$w.files") or die; print $f map { "$_\0" } sort keys %keep; close $f;
+    open(my $o, ">>", $cf) or die; print $o map { "$_\0" } sort keys %keep; close $o;
+    open(my $v, ">", "$w.vols") or die;
+    for my $i (0 .. $#vols) {
+      my $d = $vols[$i];
+      print $v "$d\0$vol{$d}{name}\0";
+      open(my $l, ">", "$w.vol.$i") or die; print $l map { "$_\0" } sort @{$vol{$d}{list}}; close $l;
+    }
+    close $v;' < "$WORK/proj.$p.members"
+}
+
+# rr_projects_stage: extract each project's archive into $STAGE/.projects/
+# <proj>/, sort its members (rr_projects_sort), and pick the volumes to
+# restore: RR_VOL, RR_VOL_SRC[<name>] (the staged _data), RR_VOL_LIST[<name>]
+# (its list), RR_VOL_PROJ[<name>]. A name docker would not accept is refused
+# here and never reaches docker; a name already taken from an earlier
+# project is restored once, from the first.
+rr_projects_stage() {
+  local p x d v i
+  declare -gA RR_VOL_SRC=() RR_VOL_LIST=() RR_VOL_PROJ=() RR_VOL_MP=()
+  RR_VOL=() RR_VOL_REFUSED=0
+  rm -rf -- "$STAGE/.projects" "$WORK/proj.claimed"
+  mkdir -m 700 -- "$STAGE/.projects" || return 1
+  for p in "${RR_PROJ[@]}"; do
+    x="$STAGE/.projects/$p"
+    mkdir -m 700 -- "$x" || return 1
+    # umask 022: the parents tar makes for members (root/, root/app/, var/
+    # ...; not members themselves) are 0755, not this runner's 0700, should
+    # one be created on the target. Members keep their archived modes.
+    # --numeric-owner: volume data and bind-mounted config belong to the
+    # containers' uids, which need not be accounts here; mapping by the
+    # recorded name could hand them to whoever has that name on this host.
+    if ! (umask 022 && tar -xzf "${RR_PROJ_ARC[$p]}" -C "$x" --numeric-owner); then
+      echo "projects: could not extract the archive of project $p; nothing written" >&2
+      return 1
+    fi
+    rr_projects_members "${RR_PROJ_ARC[$p]}" > "$WORK/proj.$p.members" || return 1
+    rr_projects_sort "$p" || return 1
+    i=0
+    while IFS= read -r -d '' d && IFS= read -r -d '' v; do
+      if [[ ! "$v" =~ $RR_VOL_NAME_RE ]]; then
+        RR_PROJ_NOTES+=("  refused: volume $(rr_log_name "$v"): not a valid volume name (project $p); not restored")
+        RR_VOL_REFUSED=$((RR_VOL_REFUSED + 1))
+      elif [[ -n "${RR_VOL_SRC[$v]:-}" ]]; then
+        RR_PROJ_NOTES+=("  note: volume $v is also in project $p ($(rr_log_name "$d")); restored once, from project ${RR_VOL_PROJ[$v]}")
+      else
+        RR_VOL+=("$v")
+        RR_VOL_SRC[$v]="$x/$d"
+        RR_VOL_LIST[$v]="$WORK/proj.$p.vol.$i"
+        RR_VOL_PROJ[$v]=$p
+      fi
+      i=$((i + 1))
+    done < "$WORK/proj.$p.vols"
+  done
+}
+
+# rr_vol_inuse <name>: 0 when a running container uses the volume, 1 when
+# none does, 2 when docker could not answer.
+rr_vol_inuse() {
+  local out
+  out="$(docker ps -q --filter "volume=$1" < /dev/null)" || return 2
+  [[ -n "$out" ]]
+}
+
+# rr_vol_exists <name>: 0 when the last `docker volume ls` ($WORK/proj.vols)
+# lists the volume.
+rr_vol_exists() { grep -qxF -- "$1" "$WORK/proj.vols"; }
+
+# rr_vol_mountpoint <name>: the mountpoint docker reports, used as given (no
+# ROOT prefix). It must be an existing directory, not a symlink, below the
+# target root (rr_rel: everything the phase writes is ROOT-relative). Prints
+# the reason and returns 1 otherwise.
+rr_vol_mountpoint() {
+  local mp rel
+  mp="$(docker volume inspect -f '{{.Mountpoint}}' "$1" < /dev/null)" || {
+    echo "docker volume inspect $1 FAILED"; return 1; }
+  if [[ "$mp" != /* || "$mp" == *$'\n'* || ! -d "$mp" || -L "$mp" ]]; then
+    echo "docker reports a mountpoint for $1 that is not a directory here"
+    return 1
+  fi
+  rel="$(rr_rel "$mp" 2> /dev/null)" || rel=""
+  if [[ -z "$rel" ]]; then
+    echo "docker reports a mountpoint for $1 outside the target root"
+    return 1
+  fi
+  printf '%s' "$mp"
+}
+
+# rr_projects_incomplete: RR_INCOMPLETE from the refusal counts.
+rr_projects_incomplete() {
+  local -a why=()
+  if (( RR_VOL_REFUSED > 0 )); then why+=("$RR_VOL_REFUSED volume(s)"); fi
+  if (( RR_PROJ_REFUSED > 0 )); then why+=("$RR_PROJ_REFUSED project(s)"); fi
+  if (( ${#why[@]} > 0 )); then
+    RR_INCOMPLETE="$(IFS=,; printf '%s' "${why[*]}" | sed 's/,/, /g') not restored"
+  fi
+}
+
+# rr_projects_preview: per project its archive, its files (itemized against
+# the target), then each volume: refused when a running container uses it;
+# itemized against its mountpoint when it exists; otherwise "volume + <name>"
+# and its files against an empty directory (it is created on yes). With
+# docker not running, no volume can be looked up yet: each is shown as new.
+rr_projects_preview() {
+  local n=0 p v l list mp why c
+  local -a fresh=()
+  RR_VOL_OK=()
+  for l in "${RR_PROJ_NOTES[@]}"; do echo "$l"; done
+  for p in "${RR_PROJ[@]}"; do
+    echo "  project $p: ${RR_PROJ_ARC[$p]##*/}"
+    list="$WORK/proj.$p.files"
+    rr_prune_symlinked_dirs "$list" "$STAGE/.projects/$p" "$ROOT" || return 1
+    if [[ -s "$list" ]]; then
+      rr_preview projects "$list" "$STAGE/.projects/$p" "$ROOT" || return 1
+      n=$((n + PREVIEW_COUNT))
+    fi
+    c=0
+    for l in "${RR_COMPOSE_FILES[@]}"; do
+      if perl -0ne 'BEGIN { $f = shift } chomp; if (m{(?:^|/)\Q$f\E$}) { $hit = 1; last } END { exit !$hit }' \
+           "$l" "$list"; then c=1; fi
+    done
+    if (( c == 0 )); then echo "  warn: project $p: no compose file restored from its archive"; fi
+  done
+
+  if [[ "$RR_DOCKER" == inactive ]]; then
+    echo "  docker is not running: it is started on yes (systemctl start docker). Until"
+    echo "  then no volume can be looked up, so each is shown as new; one that exists"
+    echo "  after all has every file it overwrites kept, as always."
+  elif [[ "$RR_DOCKER" == active ]]; then
+    if ! docker volume ls -q < /dev/null > "$WORK/proj.vols"; then
+      echo "projects: docker volume ls FAILED" >&2
+      return 1
+    fi
+  fi
+  for v in "${RR_VOL[@]}"; do
+    list="${RR_VOL_LIST[$v]}"
+    if [[ "$RR_DOCKER" == active ]]; then
+      rr_vol_inuse "$v"
+      case $? in
+        0) echo "  refused: volume $v is in use by a running container; not restored (stop it, then run projects again)"
+           RR_VOL_REFUSED=$((RR_VOL_REFUSED + 1))
+           continue ;;
+        2) echo "projects: docker ps FAILED" >&2
+           return 1 ;;
+      esac
+      if rr_vol_exists "$v"; then
+        if ! mp="$(rr_vol_mountpoint "$v")"; then
+          echo "  refused: volume $v: $mp; not restored"
+          RR_VOL_REFUSED=$((RR_VOL_REFUSED + 1))
+          continue
+        fi
+        echo "  volume $v (exists; project ${RR_VOL_PROJ[$v]}):"
+        rr_prune_symlinked_dirs "$list" "${RR_VOL_SRC[$v]}" "$mp" || return 1
+        if [[ -s "$list" ]]; then
+          rr_preview projects "$list" "${RR_VOL_SRC[$v]}" "$mp" || return 1
+          n=$((n + PREVIEW_COUNT))
+        fi
+        RR_VOL_OK+=("$v")
+        continue
+      fi
+    fi
+    echo "  volume + $v (project ${RR_VOL_PROJ[$v]}; created on yes, by docker volume create)"
+    n=$((n + 1))
+    fresh=()
+    mapfile -d '' -t fresh < "$list"
+    if (( ${#fresh[@]} > 0 )); then
+      # Its files against an empty directory: what a new volume receives.
+      # The volume root itself (".") is not shown: docker makes it.
+      mkdir -p -m 700 -- "$WORK/empty" || return 1
+      printf '%s\0' "${fresh[@]}" | perl -0ne 'print unless $_ eq ".\0"' > "$WORK/proj.fresh" || return 1
+      if [[ -s "$WORK/proj.fresh" ]]; then
+        rr_rsync -n --files-from="$WORK/proj.fresh" --out-format="%i volume:$v/%n" \
+          -- "${RR_VOL_SRC[$v]}/" "$WORK/empty/" > "$WORK/proj.fresh.out" || return 1
+        n=$((n + $(wc -l < "$WORK/proj.fresh.out")))
+        sed 's/^/  /' "$WORK/proj.fresh.out"
+      fi
+    fi
+    RR_VOL_OK+=("$v")
+  done
+  PREVIEW_COUNT=$n
+  rr_projects_incomplete
+  return 0
+}
+
+# rr_projects_apply: the project files, then the volumes. Docker, if it was
+# not running, is started first (only now, after yes). Each volume is checked
+# again for a running container (one may have started since the preview,
+# with docker itself); one that is in use now is refused and skipped. A
+# missing volume is created with docker volume create, and recorded so a
+# rollback removes it again.
+rr_projects_apply() {
+  local p v mp list undo="$PRE_DIR/projects.volumes"
+  RR_VOL_DONE=()
+  mkdir -p -- "$PRE_DIR" || return 1
+  : >> "$undo" || return 1
+  for p in "${RR_PROJ[@]}"; do
+    list="$WORK/proj.$p.files"
+    if [[ -s "$list" ]]; then rr_apply projects "$list" "$STAGE/.projects/$p" "$ROOT" || return 1; fi
+  done
+  (( ${#RR_VOL_OK[@]} > 0 )) || return 0
+
+  if [[ "$RR_DOCKER" == inactive ]]; then
+    echo "projects: systemctl start docker"
+    if ! systemctl start docker; then
+      echo "projects: systemctl start docker FAILED" >&2
+      return 1
+    fi
+  fi
+  if ! docker volume ls -q < /dev/null > "$WORK/proj.vols"; then
+    echo "projects: docker volume ls FAILED" >&2
+    return 1
+  fi
+  for v in "${RR_VOL_OK[@]}"; do
+    rr_vol_inuse "$v"
+    case $? in
+      0) echo "  refused: volume $v is in use by a running container now; not restored (stop it, then run projects again)"
+         RR_VOL_REFUSED=$((RR_VOL_REFUSED + 1))
+         continue ;;
+      2) echo "projects: docker ps FAILED" >&2
+         return 1 ;;
+    esac
+    if ! rr_vol_exists "$v"; then
+      if ! docker volume create "$v" < /dev/null > /dev/null; then
+        echo "projects: docker volume create $v FAILED" >&2
+        return 1
+      fi
+      echo "$v" >> "$undo"
+      echo "  volume created: $v"
+    fi
+    if ! mp="$(rr_vol_mountpoint "$v")"; then
+      echo "projects: volume $v: $mp" >&2
+      return 1
+    fi
+    RR_VOL_MP[$v]=$mp
+    list="${RR_VOL_LIST[$v]}"
+    rr_prune_symlinked_dirs "$list" "${RR_VOL_SRC[$v]}" "$mp" || return 1
+    if [[ -s "$list" ]]; then rr_apply projects "$list" "${RR_VOL_SRC[$v]}" "$mp" || return 1; fi
+    RR_VOL_DONE+=("$v")
+  done
+  rr_projects_incomplete
+  return 0
+}
+
+# rr_projects_check: done when each restored volume exists (and holds files,
+# when its archived data did), and each compose file the archive holds is in
+# place.
+rr_projects_check() {
+  local v p l ok=0
+  if (( ${#RR_VOL_DONE[@]} > 0 )); then
+    if ! docker volume ls -q < /dev/null > "$WORK/proj.vols"; then
+      echo "projects: check FAILED: docker volume ls" >&2
+      return 1
+    fi
+  fi
+  for v in "${RR_VOL_DONE[@]}"; do
+    if ! rr_vol_exists "$v"; then
+      echo "projects: check: volume $v does not exist" >&2
+      ok=1
+    elif [[ -n "$(find "${RR_VOL_SRC[$v]}" -mindepth 1 -print -quit)" \
+            && -z "$(find "${RR_VOL_MP[$v]}" -mindepth 1 -print -quit)" ]]; then
+      echo "projects: check: volume $v is empty" >&2
+      ok=1
+    fi
+  done
+  for p in "${RR_PROJ[@]}"; do
+    while IFS= read -r -d '' l; do
+      if [[ ! -f "${ROOT%/}/$l" ]]; then
+        echo "projects: check: $(rr_log_name "$l") is missing" >&2
+        ok=1
+      fi
+    done < <(perl -0ne '
+      BEGIN { %c = map { $_ => 1 } splice @ARGV, 1 }
+      chomp; print "$_\0" if m{([^/]+)$} && $c{$1};' "$WORK/proj.$p.files" "${RR_COMPOSE_FILES[@]}")
+  done
+  return $ok
+}
+
+# rr_projects_rolledback: after the engine put the files back, remove the
+# volumes this run created (newest first); they hold nothing of the host's.
+rr_projects_rolledback() {
+  local undo="$PRE_DIR/projects.volumes" i ok=0
+  local -a vs=()
+  [[ -s "$undo" ]] || return 0
+  mapfile -t vs < "$undo"
+  for (( i = ${#vs[@]} - 1; i >= 0; i-- )); do
+    if docker volume rm "${vs[i]}" < /dev/null > /dev/null; then
+      echo "projects: removed volume ${vs[i]} (created by this run)"
+    else
+      echo "projects: docker volume rm ${vs[i]} FAILED" >&2
+      ok=1
+    fi
+  done
+  return $ok
+}
+
+# rr_phase_projects: find and stage the project archives, then refuse, before
+# anything is shown or written, when there are volumes to restore and docker
+# is not installed (the apt phase installs it). Docker that is installed but
+# not running is started by the apply, after yes.
+rr_phase_projects() {
+  rr_projects_find
+  if ! rr_projects_stage; then
+    echo "projects: could not stage the project archives; nothing written" >&2
+    exit 2
+  fi
+  RR_DOCKER=""
+  if (( ${#RR_VOL[@]} > 0 )); then
+    if ! command -v docker > /dev/null || ! systemctl cat docker > /dev/null 2>&1; then
+      echo "projects: the archive holds docker volumes, but docker is not installed on this host" >&2
+      echo "          (the apt phase installs it); refusing the phase, nothing written" >&2
+      exit 2
+    fi
+    if systemctl is-active --quiet docker; then RR_DOCKER=active; else RR_DOCKER=inactive; fi
+  fi
+  rr_run_phase projects
+}
+
+# --- services ----------------------------------------------------------------
+#
+# Brings the restored host's services up: cron, docker and fail2ban, the
+# restored units the etc phase enables, ufw (guarded), and ssh last (guarded),
+# each with `systemctl enable --now` when it is not both enabled and active.
+# A unit that is already enabled and active is left alone, so a re-run has
+# nothing to do. Then it prints, for each compose project, the compose-up
+# command for the operator's agent to propose; it never runs compose.
+
+RR_SVC_CORE=(cron docker fail2ban)
+RR_SVC_PLAN=()      # units to enable --now, in order (ssh, if planned, last)
+RR_SVC_CHECK=()     # units that must be active for the phase to be done
+RR_SVC_UFW=0        # ufw is enabled (RR_SVC_UFW_EN) and restarted
+RR_SVC_UFW_EN=0
+RR_SVC_SSH=0        # ssh is in the plan
+RR_SVC_PORTS=""     # the ssh port(s), for the reminder
+
+# rr_svc_state <unit>: "missing" (systemd does not know it: not installed),
+# "ok" (enabled and active) or "todo".
+rr_svc_state() {
+  if ! systemctl cat "$1" > /dev/null 2>&1; then echo missing; return 0; fi
+  if systemctl is-enabled --quiet "$1" && systemctl is-active --quiet "$1"; then echo ok; else echo todo; fi
+}
+
+# rr_svc_units: the restored units the etc phase enables, recomputed from the
+# staged archive (services may run in a later invocation than etc): staged
+# unit files (regular files with a plain unit name) that are on this host
+# under etc/systemd/system, that no package owns, and that are not copies of
+# a unit the host ships under lib/ or usr/lib/ (a cross-release etc leaves
+# those for review); then those the archive had a *.wants/ link for. Status 1
+# when dpkg cannot answer.
+rr_svc_units() {
+  local f n b="${ROOT%/}" own
+  local -a units=()
+  for f in "$STAGE"/etc/systemd/system/*.service "$STAGE"/etc/systemd/system/*.timer; do
+    [[ -f "$f" && ! -L "$f" ]] || continue
+    n="${f##*/}"
+    [[ "$n" =~ $RR_UNIT_RE ]] || continue
+    [[ -f "$b/etc/systemd/system/$n" && ! -L "$b/etc/systemd/system/$n" ]] || continue
+    if [[ -e "$b/lib/systemd/system/$n" || -L "$b/lib/systemd/system/$n" \
+          || -e "$b/usr/lib/systemd/system/$n" || -L "$b/usr/lib/systemd/system/$n" ]]; then
+      continue
+    fi
+    own=0
+    rr_is_pkg_owned "/etc/systemd/system/$n" || own=$?
+    if (( own == 2 )); then
+      echo "services: dpkg could not say whether /etc/systemd/system/$n is package-owned; refusing the phase (nothing done)" >&2
+      return 1
+    fi
+    if (( own == 0 )); then continue; fi
+    units+=("$n")
+  done
+  if [[ ${#units[@]} -gt 0 ]]; then rr_units_wanted "${units[@]}"; fi
+  return 0
+}
+
+# rr_ufw_allows <port>: 0 when the host's (restored) etc/ufw/user.rules has a
+# ufw-user-input rule that accepts TCP to <port> from anywhere: -j ACCEPT or
+# -j ufw-user-limit-accept (ufw limit), --dport <port> or a --dports list or
+# range holding it (whole numbers, so 22 is not 2222), tcp or no protocol,
+# and no -s source restriction (that could exclude the operator).
+rr_ufw_allows() {
+  local f="${ROOT%/}/etc/ufw/user.rules"
+  [[ -f "$f" ]] || return 1
+  awk -v port="$1" '
+    function inlist(s, p,   n, a, i, r) {
+      n = split(s, a, ",")
+      for (i = 1; i <= n; i++) {
+        if (a[i] ~ /^[0-9]+$/ && a[i] + 0 == p + 0) return 1
+        if (a[i] ~ /^[0-9]+:[0-9]+$/) {
+          split(a[i], r, ":")
+          if (p + 0 >= r[1] + 0 && p + 0 <= r[2] + 0) return 1
+        }
+      }
+      return 0
+    }
+    $1 == "-A" && $2 == "ufw-user-input" {
+      acc = 0; src = 0; proto = ""; hit = 0
+      for (i = 3; i <= NF; i++) {
+        if ($i == "-j" && ($(i + 1) == "ACCEPT" || $(i + 1) == "ufw-user-limit-accept")) acc = 1
+        if ($i == "-s" || $i == "--source" || $i == "--src") src = 1
+        if ($i == "-p" || $i == "--protocol") proto = $(i + 1)
+        if ($i == "--dport" || $i == "--dports" || $i == "--destination-port" || $i == "--destination-ports")
+          if (inlist($(i + 1), port)) hit = 1
+      }
+      if (acc && !src && hit && (proto == "" || proto == "tcp")) found = 1
+    }
+    END { exit !found }' "$f"
+}
+
+# rr_services_preview: the plan, one counted line per unit to bring up. Not
+# counted: units that are not installed (the phase is then "incomplete"), and
+# the ufw warning: ufw is restarted only if its restored rules allow every
+# port sshd listens on (`sshd -T`); otherwise it is left alone, the phase is
+# "incomplete", and the warning stays until the rules are fixed.
+rr_services_preview() {
+  local u st n=0 missing=0 p ufwbad=0
+  local -a extra=() ports=() bad=()
+  RR_SVC_PLAN=() RR_SVC_CHECK=() RR_SVC_UFW=0 RR_SVC_UFW_EN=0 RR_SVC_SSH=0 RR_SVC_PORTS=""
+  rr_svc_units > "$WORK/svc.units" || return 1
+  mapfile -t extra < "$WORK/svc.units"
+
+  for u in "${RR_SVC_CORE[@]}" "${extra[@]}" ufw ssh; do
+    st="$(rr_svc_state "$u")"
+    if [[ "$st" == missing ]]; then
+      echo "  note: $u is not installed; not started"
+      missing=$((missing + 1))
+      continue
+    fi
+    if [[ "$u" == ufw ]]; then
+      mapfile -t ports < <(sshd -T 2> /dev/null | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }')
+      if [[ ${#ports[@]} -eq 0 ]]; then
+        echo "  warn: could not read the ssh port (sshd -T); ufw not restarted"
+        ufwbad=1
+        continue
+      fi
+      bad=()
+      for p in "${ports[@]}"; do
+        if ! rr_ufw_allows "$p"; then bad+=("$p"); fi
+      done
+      if [[ ${#bad[@]} -gt 0 ]]; then
+        echo "  warn: ufw rules do not allow ssh port ${bad[*]}"
+        echo "        ufw not restarted. Allow the port in /etc/ufw/user.rules (tcp, from"
+        echo "        anywhere) and run services again; until then, a reload or reboot that"
+        echo "        loads these rules would shut SSH out."
+        ufwbad=1
+        continue
+      fi
+      RR_SVC_PORTS="${ports[*]}"
+      RR_SVC_CHECK+=(ufw)
+      if [[ "$st" == todo ]]; then
+        RR_SVC_UFW=1
+        p="systemctl restart"
+        if ! systemctl is-enabled --quiet ufw; then RR_SVC_UFW_EN=1 p="systemctl enable, then restart"; fi
+        echo "  service ufw: $p (its rules allow ssh port ${ports[*]})"
+        n=$((n + 1))
+      fi
+      continue
+    fi
+    RR_SVC_CHECK+=("$u")
+    if [[ "$st" == todo ]]; then
+      echo "  service $u: systemctl enable --now"
+      RR_SVC_PLAN+=("$u")
+      if [[ "$u" == ssh ]]; then RR_SVC_SSH=1; fi
+      n=$((n + 1))
+    fi
+  done
+  PREVIEW_COUNT=$n
+  local -a why=()
+  if (( missing > 0 )); then why+=("$missing unit(s) not installed"); fi
+  if (( ufwbad > 0 )); then why+=("ufw not restarted"); fi
+  if (( ${#why[@]} > 0 )); then RR_INCOMPLETE="$(IFS=,; printf '%s' "${why[*]}" | sed 's/,/, /g')"; fi
+  return 0
+}
+
+# rr_services_precheck: ssh is started only on a configuration sshd accepts.
+rr_services_precheck() {
+  if (( RR_SVC_SSH == 1 )) && ! sshd -t > /dev/null 2>&1; then
+    echo "services: sshd -t FAILED: ssh is not started on this configuration; fix it and run services again" >&2
+    return 1
+  fi
+  return 0
+}
+
+# rr_services_apply: the plan, in order: the units, then ufw, then ssh (whose
+# configuration is checked once more right before).
+rr_services_apply() {
+  local u
+  for u in "${RR_SVC_PLAN[@]}"; do
+    [[ "$u" != ssh ]] || continue
+    echo "services: systemctl enable --now $u"
+    if ! systemctl enable --now "$u"; then
+      echo "services: systemctl enable --now $u FAILED" >&2
+      return 1
+    fi
+  done
+  if (( RR_SVC_UFW == 1 )); then
+    if (( RR_SVC_UFW_EN == 1 )); then
+      echo "services: systemctl enable ufw"
+      if ! systemctl enable ufw; then echo "services: systemctl enable ufw FAILED" >&2; return 1; fi
+    fi
+    echo "services: systemctl restart ufw"
+    if ! systemctl restart ufw; then echo "services: systemctl restart ufw FAILED" >&2; return 1; fi
+  fi
+  if (( RR_SVC_SSH == 1 )); then
+    rr_services_precheck || return 1
+    echo "services: systemctl enable --now ssh"
+    if ! systemctl enable --now ssh; then echo "services: systemctl enable --now ssh FAILED" >&2; return 1; fi
+  fi
+  return 0
+}
+
+# rr_services_check: done when every installed unit of the plan is active.
+rr_services_check() {
+  local u ok=0
+  for u in "${RR_SVC_CHECK[@]}"; do
+    if ! systemctl is-active --quiet "$u"; then
+      echo "services: check: $u is not active" >&2
+      ok=1
+    fi
+  done
+  return $ok
+}
+
+# rr_services_after: the second-session reminder, when ssh or the firewall
+# changed under the operator's feet.
+rr_services_after() {
+  local what=""
+  if (( RR_SVC_SSH == 1 )); then what=ssh; fi
+  if (( RR_SVC_UFW == 1 )); then what="${what:+$what and }ufw"; fi
+  [[ -n "$what" ]] || return 0
+  echo "services: $what came up on the restored configuration. Before closing this"
+  echo "     session, open a second session and log in with it."
+}
+
+# rr_services_rolledback: services has no files to put back; what it started
+# stays started.
+rr_services_rolledback() {
+  echo "services: units started or restarted above stay as they are; check them by hand" >&2
+  return 0
+}
+
+# rr_services_next: one line per compose project in the archive: the command
+# the operator's agent proposes next. Never run here. The wrapper's path is
+# its usual one when the archive holds it (the sbin phase restores it there),
+# else a placeholder.
+rr_services_next() {
+  local w='<REMOTE_MAINT_PATH>' p
+  if [[ -f "$STAGE/usr/local/sbin/claude-maint" && ! -L "$STAGE/usr/local/sbin/claude-maint" ]]; then
+    w=/usr/local/sbin/claude-maint
+  fi
+  rr_projects_find
+  [[ ${#RR_PROJ[@]} -gt 0 ]] || return 0
+  echo "services: start each compose project through the wrapper (this runner never does):"
+  for p in "${RR_PROJ[@]}"; do echo "next: sudo $w compose-up $p confirm"; done
+}
+
+rr_phase_services() {
+  rr_run_phase services
+  rr_services_next
+}
+
 # --- main --------------------------------------------------------------------
 
 rr_main() {
@@ -2164,11 +2877,7 @@ rr_main() {
   for p in "${PHASES[@]}"; do
     echo
     echo "== $p"
-    if declare -F "rr_phase_$p" > /dev/null; then
-      "rr_phase_$p"
-    else
-      echo "$p: not implemented yet (skipped)"
-    fi
+    "rr_phase_$p"
   done
   echo
   echo "restore run finished. The archive stays at $ARCHIVE."

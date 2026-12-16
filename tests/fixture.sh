@@ -47,6 +47,19 @@
 #                               top-level home dir is recorded as root:0
 #                               root:0 by name; without, all members are
 #                               numeric 0/0 as before
+#         --project-volume NAME (repeatable)
+#                               builds the nested app project archive the
+#                               way the wrapper's compose-backup does
+#                               (absolute paths, leading / stripped, only
+#                               the paths it names): root/app's compose
+#                               file (so root/ and root/app/ are NOT
+#                               members), the bind-mounted dir root/app/conf
+#                               (0750), and for each NAME the volume dir
+#                               var/lib/docker/volumes/NAME/_data (0700, a
+#                               file, a subdir, and db.dat whose header
+#                               records owner and group NAME root with
+#                               id 999, as a container's uid does)
+#         --wrapper             adds usr/local/sbin/claude-maint
 #
 #   fx_root <dir> [--codename C] [--etc] [--apt] [--accounts]
 #       builds a target tree (the "fresh host") to restore into. --etc adds
@@ -324,9 +337,9 @@ _fx_accounts_root() {
 
 fx_archive() {
   local dir=$1 id=debian codename=trixie osr=file usrlib=0 lsb=0 debver=0 debsrc=0 srclist=0 etc=0
-  local apt=0 pkglist=1 accounts=0
+  local apt=0 pkglist=1 accounts=0 wrapper=0
   local src nest m x own grp
-  local -a homeown=()
+  local -a homeown=() pvols=()
   local -a members=()
   shift
   while [[ $# -gt 0 ]]; do
@@ -348,6 +361,8 @@ fx_archive() {
       --accounts) accounts=1; shift ;;
       --accounts-clean) accounts=2; shift ;;
       --home-owner) homeown+=("$2 $3 $4"); shift 4 ;;
+      --project-volume) pvols+=("$2"); shift 2 ;;
+      --wrapper) wrapper=1; shift ;;
       *) echo "fx_archive: unknown flag $1" >&2; return 1 ;;
     esac
   done
@@ -396,6 +411,7 @@ fx_archive() {
   _fx_file "$src/usr/local/sbin/sub/keep" 644 'keep'
   chmod 750 "$src/usr/local/sbin/sub"
   _fx_file "$src/usr/local/sbin/same-content" 755 'same content'
+  if [[ $wrapper -eq 1 ]]; then _fx_file "$src/usr/local/sbin/claude-maint" 755 'wrapper'; fi
 
   # home: odd names, a changed file, keys to merge.
   _fx_file "$src/home/alice/notes.txt" 644 'notes v2'
@@ -425,8 +441,32 @@ fx_archive() {
   nest="$(mktemp -d "$dir/.nest.XXXXXX")"
   _fx_file "$nest/root/app/docker-compose.yml" 644 'services: {}'
   mkdir -p "$src/var/backups/hostkeeper/app"
-  _fx_settle "$nest"
-  tar -czf "$src/var/backups/hostkeeper/app/20261130-020000.tar.gz" --sort=name --owner=0 --group=0 --numeric-owner -C "$nest" root
+  if [[ ${#pvols[@]} -eq 0 ]]; then
+    _fx_settle "$nest"
+    tar -czf "$src/var/backups/hostkeeper/app/20261130-020000.tar.gz" --sort=name --owner=0 --group=0 --numeric-owner -C "$nest" root
+  else
+    _fx_file "$nest/root/app/conf/app.conf" 640 'listen 8080'
+    chmod 750 "$nest/root/app/conf"
+    for x in "${pvols[@]}"; do
+      _fx_file "$nest/var/lib/docker/volumes/$x/_data/data.txt" 644 "volume $x data"
+      _fx_file "$nest/var/lib/docker/volumes/$x/_data/sub/more.txt" 644 "volume $x more"
+      _fx_file "$nest/var/lib/docker/volumes/$x/_data/db.dat" 600 "volume $x db"
+      chmod 700 "$nest/var/lib/docker/volumes/$x/_data"
+    done
+    _fx_settle "$nest"
+    (
+      cd "$nest" || exit 1
+      ms=(root/app/docker-compose.yml root/app/conf)
+      for x in "${pvols[@]}"; do ms+=("var/lib/docker/volumes/$x/_data"); done
+      tar -cf "$dir/.nest.tar" --sort=name --owner=0 --group=0 --numeric-owner \
+        --exclude='var/lib/docker/volumes/*/_data/db.dat' -- "${ms[@]}"
+      for x in "${pvols[@]}"; do
+        tar -rf "$dir/.nest.tar" --owner=root:999 --group=root:999 -- "var/lib/docker/volumes/$x/_data/db.dat"
+      done
+    ) || return 1
+    gzip -n -c "$dir/.nest.tar" > "$src/var/backups/hostkeeper/app/20261130-020000.tar.gz"
+    rm -f "$dir/.nest.tar"
+  fi
   rm -rf "$nest"
 
   if [[ $apt -eq 1 ]]; then

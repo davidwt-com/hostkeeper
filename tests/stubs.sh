@@ -49,6 +49,17 @@
 #                         `dpkg --get-selections` reports
 #   STUB_DOCKER_INUSE     whitespace-separated volume names that
 #                         `docker ps --filter volume=<name>` reports as in use
+#   STUB_SYSTEMCTL_NOUNIT    whitespace-separated units that `systemctl cat
+#                         <unit>` reports as unknown (exit 1): not installed
+#   STUB_SYSTEMCTL_DISABLED  whitespace-separated units that `systemctl
+#                         is-enabled [--quiet] <unit>` reports as disabled
+#                         (exit 1); every other unit is enabled
+#
+# Docker volumes live where the stub keeps them, under $ROOT: a volume exists
+# when $ROOT/var/lib/docker/volumes/<name>/_data does. `docker volume create`
+# makes that directory, `docker volume ls -q` lists the names that have one,
+# `docker volume rm` deletes it, and `docker volume inspect` prints it (and,
+# as before, makes it if it is missing).
 #
 # Stubs that read stdin save it to <statedir>/<name>[-<subcommand>].stdin, so a
 # test can check what was fed in without it ever appearing in argv.
@@ -281,11 +292,34 @@ case "$name" in
     ;;
   docker)
     case "${1:-} ${2:-}" in
-      "volume create") echo "${*: -1}"; exit 0 ;;
+      "volume create")
+        v="${*: -1}"
+        r="$(safe_root)" || exit 1
+        # 0755 whatever the caller's umask, as docker makes it.
+        (umask 022 && mkdir -p "$r/var/lib/docker/volumes/$v/_data")
+        echo "$v"
+        exit 0
+        ;;
+      "volume ls")
+        if [[ -n "${ROOT:-}" && "${ROOT%/}" != "" && -d "${ROOT%/}/var/lib/docker/volumes" ]]; then
+          for d in "${ROOT%/}"/var/lib/docker/volumes/*/_data; do
+            [[ -d "$d" ]] || continue
+            d="${d%/_data}"
+            echo "${d##*/}"
+          done
+        fi
+        exit 0
+        ;;
+      "volume rm")
+        v="${*: -1}"
+        r="$(safe_root)" || exit 1
+        rm -rf -- "$r/var/lib/docker/volumes/$v"
+        exit 0
+        ;;
       "volume inspect")
         v="${*: -1}"
         r="$(safe_root)" || exit 1
-        mkdir -p "$r/var/lib/docker/volumes/$v/_data"
+        (umask 022 && mkdir -p "$r/var/lib/docker/volumes/$v/_data")
         echo "$r/var/lib/docker/volumes/$v/_data"
         exit 0
         ;;
@@ -307,6 +341,18 @@ case "$name" in
     if [[ "${1:-}" == "is-active" ]]; then
       for u in ${STUB_SYSTEMCTL_INACTIVE:-}; do
         if [[ "$u" == "${*: -1}" ]]; then exit 3; fi
+      done
+      exit 0
+    fi
+    if [[ "${1:-}" == "cat" ]]; then
+      for u in ${STUB_SYSTEMCTL_NOUNIT:-}; do
+        if [[ "$u" == "${*: -1}" ]]; then echo "No files found for ${*: -1}." >&2; exit 1; fi
+      done
+      exit 0
+    fi
+    if [[ "${1:-}" == "is-enabled" ]]; then
+      for u in ${STUB_SYSTEMCTL_DISABLED:-}; do
+        if [[ "$u" == "${*: -1}" ]]; then exit 1; fi
       done
       exit 0
     fi
