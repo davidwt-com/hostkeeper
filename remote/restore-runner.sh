@@ -2385,11 +2385,14 @@ rr_vol_mountpoint() {
   printf '%s' "$mp"
 }
 
-# rr_projects_incomplete: RR_INCOMPLETE from the refusal counts.
+# rr_projects_incomplete: RR_INCOMPLETE from the refusal counts, including the
+# paths rr_prune_symlinked_dirs refused (RR_PRUNED, reset by the engine each
+# phase): a project file left out that way is one the done check never sees.
 rr_projects_incomplete() {
   local -a why=()
   if (( RR_VOL_REFUSED > 0 )); then why+=("$RR_VOL_REFUSED volume(s)"); fi
   if (( RR_PROJ_REFUSED > 0 )); then why+=("$RR_PROJ_REFUSED project(s)"); fi
+  if (( ${#RR_PRUNED[@]} > 0 )); then why+=("${#RR_PRUNED[@]} path(s) under a symlink"); fi
   if (( ${#why[@]} > 0 )); then
     RR_INCOMPLETE="$(IFS=,; printf '%s' "${why[*]}" | sed 's/,/, /g') not restored"
   fi
@@ -2670,11 +2673,15 @@ rr_svc_units() {
   return 0
 }
 
-# rr_ufw_allows <port>: 0 when the host's (restored) etc/ufw/user.rules has a
-# ufw-user-input rule that accepts TCP to <port> from anywhere: -j ACCEPT or
-# -j ufw-user-limit-accept (ufw limit), --dport <port> or a --dports list or
-# range holding it (whole numbers, so 22 is not 2222), tcp or no protocol,
-# and no -s source restriction (that could exclude the operator).
+# rr_ufw_allows <port>: 0 when the host's (restored) etc/ufw/user.rules lets
+# TCP to <port> in for everyone. The ufw-user-input rules that name the port
+# (--dport, or a --dports list or range holding it, as whole numbers so 22 is
+# not 2222; tcp or no protocol) are read in order, as ufw applies them, and
+# the first unrestricted one decides: -j ACCEPT or -j ufw-user-limit-accept
+# (ufw limit) allows, -j DROP or REJECT does not. A rule restricted to a
+# source (-s), a destination address (-d) or an interface (-i) decides
+# nothing: after a migration the operator's address, the host's address and
+# its interface names may all differ, so only an unrestricted accept counts.
 rr_ufw_allows() {
   local f="${ROOT%/}/etc/ufw/user.rules"
   [[ -f "$f" ]] || return 1
@@ -2691,15 +2698,19 @@ rr_ufw_allows() {
       return 0
     }
     $1 == "-A" && $2 == "ufw-user-input" {
-      acc = 0; src = 0; proto = ""; hit = 0
+      tgt = ""; limited = 0; proto = ""; hit = 0
       for (i = 3; i <= NF; i++) {
-        if ($i == "-j" && ($(i + 1) == "ACCEPT" || $(i + 1) == "ufw-user-limit-accept")) acc = 1
-        if ($i == "-s" || $i == "--source" || $i == "--src") src = 1
+        if ($i == "-j") tgt = $(i + 1)
+        if ($i == "-s" || $i == "--source" || $i == "--src" \
+            || $i == "-d" || $i == "--destination" || $i == "--dst" \
+            || $i == "-i" || $i == "--in-interface") limited = 1
         if ($i == "-p" || $i == "--protocol") proto = $(i + 1)
         if ($i == "--dport" || $i == "--dports" || $i == "--destination-port" || $i == "--destination-ports")
           if (inlist($(i + 1), port)) hit = 1
       }
-      if (acc && !src && hit && (proto == "" || proto == "tcp")) found = 1
+      if (!hit || limited || (proto != "" && proto != "tcp")) next
+      if (tgt == "ACCEPT" || tgt == "ufw-user-limit-accept") { found = 1; exit }
+      if (tgt == "DROP" || tgt == "REJECT") exit
     }
     END { exit !found }' "$f"
 }

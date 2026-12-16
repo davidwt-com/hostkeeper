@@ -227,6 +227,7 @@ rr "yes\n" "$ARC" projects
 t_grep 'refused: root/app is a symlink on this host' "$OUT" "symlinked project dir: refused"
 t_nofile "$R/elsewhere/docker-compose.yml" "symlinked project dir: nothing written through it"
 t_file "$R/$MP/data.txt" "symlinked project dir: the volume is still restored"
+t_grep 'projects: incomplete: .*path\(s\) under a symlink' "$OUT" "symlinked project dir: the phase is incomplete, not done"
 
 # --- the default fixture project: config only, no volume, docker not needed -------------
 
@@ -290,6 +291,43 @@ ARC="$(fx_archive "$E/a")"
 STUB_SSHD_PORT=22 STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
 t_grep 'warn: ufw rules do not allow ssh port 22$' "$OUT" "services: a rule for 2222 does not allow 22"
 t_nogrep '^systemctl restart ufw' "$CALLS" "services: ufw not restarted for port 22"
+
+# raw_rules <line>...: user.rules holding exactly these rule lines.
+raw_rules() {
+  mkdir -p "$R/etc/ufw"
+  { echo "*filter"; printf '%s\n' "$@"; echo "COMMIT"; } > "$R/etc/ufw/user.rules"
+}
+# An address built at run time, so no address literal sits in this file.
+ADDR="$(printf '%d.%d.%d.%d' 198 51 100 7)"
+# Rules that accept the port only on some path (to one address, on one
+# interface, from one source), or after a rule that drops it for everyone,
+# do not count: the restart must fail closed.
+for case in "to-addr|-A ufw-user-input -p tcp -d $ADDR --dport 22 -j ACCEPT" \
+            "in-iface|-A ufw-user-input -i eth0 -p tcp --dport 22 -j ACCEPT" \
+            "from-src|-A ufw-user-input -p tcp -s $ADDR --dport 22 -j ACCEPT" \
+            "drop-first|-A ufw-user-input -p tcp --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
+  label="${case%%|*}"
+  IFS='|' read -r -a lines <<< "${case#*|}"
+  new_env "svc-$label"
+  raw_rules "${lines[@]}"
+  ARC="$(fx_archive "$E/a")"
+  STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+  t_grep 'warn: ufw rules do not allow ssh port 22$' "$OUT" "services, $label rule: warning"
+  t_nogrep '^systemctl (restart|enable)[a-z -]* ufw' "$CALLS" "services, $label rule: ufw left alone"
+done
+# A dports list or range holding the port, and a limit rule, do count.
+for case in "dports|-A ufw-user-input -p tcp -m multiport --dports 80,22,443 -j ACCEPT" \
+            "range|-A ufw-user-input -p tcp -m multiport --dports 20:30 -j ACCEPT" \
+            "limit|-A ufw-user-input -p tcp --dport 22 -j ufw-user-limit-accept" \
+            "source-drop|-A ufw-user-input -p tcp -s $ADDR --dport 22 -j DROP|-A ufw-user-input -p tcp --dport 22 -j ACCEPT"; do
+  label="${case%%|*}"
+  IFS='|' read -r -a lines <<< "${case#*|}"
+  new_env "svc-$label"
+  raw_rules "${lines[@]}"
+  ARC="$(fx_archive "$E/a")"
+  STUB_SYSTEMCTL_DISABLED=ufw rr "yes\n" "$ARC" services
+  t_grep '^systemctl restart ufw$' "$CALLS" "services, $label rule: ufw restarted"
+done
 
 # --- ssh: sshd -t must pass before it is started; second-session reminder -------------
 
